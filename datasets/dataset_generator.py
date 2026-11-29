@@ -573,7 +573,18 @@ class DatasetGenerator:
             # Use your existing routine: two classes, sum to num, not-all-equal
             shape_assign = assign_minmax_class_counts(classes, num)
         else:
-            if distinctiveness == 0:  # All shapes in the image will be the same
+            if getattr(self.conf, 'distinctive_k_values', None):
+                shapes_copy = shapes_set.copy()
+                random.shuffle(shapes_copy)
+                # K == num has no not-all-equal solution (the only count tuple summing to num
+                # with num classes is all-1s, which is exactly the forbidden all-equal case).
+                feasible_k = [k for k in self.conf.distinctive_k_values if k < num]
+                if not feasible_k:
+                    feasible_k = [min(self.conf.distinctive_k_values)]
+                k = min(np.random.choice(feasible_k), len(shapes_copy))
+                shape_subset = shapes_copy[:k]
+                shape_assign = assign_minmax_class_counts(shape_subset, num)
+            elif distinctiveness == 0:  # All shapes in the image will be the same
                 shape = np.random.choice(shapes_set)
                 shape_assign = np.repeat(shape, num)
             else:
@@ -1374,6 +1385,14 @@ def main():
     parser.add_argument('--n_shapes', type=int, default=10, help='How many shapes to the relevant training and test sets span?')
     parser.add_argument('--same', action='store_true', default=False)
     parser.add_argument('--distinctive', type=float, default=0, help='How distinctive should items within a single image be? 0 means all the same shape, 1 means as distinctive as possible, 0.3 and 0.6 in between.')
+    parser.add_argument('--distinctive_k_values', nargs='*', type=int, default=None,
+        help='If set, overrides --distinctive: for each scene, randomly pick a K (number of '
+             'distinct shape classes) from this list -- restricted to K < num_objects, since the '
+             'not-all-equal assignment has no solution when K == num_objects -- then assign shapes '
+             'from a random K-sized subset of --shapes using the not-all-equal routine. Lets CNN '
+             'pretraining data match a curriculum preset\'s shape-class diversity (e.g. 2 3 4 5 6 7 '
+             'for the "2to7" preset) without using the curriculum train/test combo-holdout '
+             'machinery -- stays i.i.d., no generalization split.')
     parser.add_argument('--unique_class_counts', action='store_true', default=False,
     help='If set, ensures each class has a unique count of targets in each image')
     # parser.add_argument('--unique_max_class_counts', action='store_true', default=False,
@@ -1460,15 +1479,17 @@ def main():
     if conf.same: # so you can still use this input argument (but the variable is not used later on)
         conf.distinctive = 0
 
-    if conf.distinctive == 0:
+    if conf.distinctive_k_values:
+        distinctiveness = f'distinct-{min(conf.distinctive_k_values)}to{max(conf.distinctive_k_values)}'
+    elif conf.distinctive == 0:
         distinctiveness = 'same'
     elif conf.distinctive == 0.3:
         distinctiveness = 'distinct-0.3'
     elif conf.distinctive == 0.6:
         distinctiveness = 'distinct-0.6'
     elif conf.distinctive == 1:
-        distinctiveness = '' # to be consisting with earlier labeling convention, 
-    else: 
+        distinctiveness = '' # to be consisting with earlier labeling convention,
+    else:
         distinctiveness = ''
     challenge = f'_{conf.challenge}' if conf.challenge != '' else ''
     # solar = 'solarized_' if conf.solarize else ''

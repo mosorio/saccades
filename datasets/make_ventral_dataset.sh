@@ -28,16 +28,29 @@ max_num="${2:-7}"
 train_size="${3:-40000}"
 test_size="${4:-4000}"
 n_glimpses="${5:-12}"
+shape_diversity="${6:-fixed2}"  # 'fixed2' (default): exactly 2 distinct shape classes per scene,
+                                # matching the original paper recipe. '2to7': randomly 2-7 distinct
+                                # classes per scene, matching the downstream curriculum task's own
+                                # "2to7" preset -- tests whether the CNN's narrower shape-class
+                                # diversity (vs. the curriculum task it feeds into) explains why its
+                                # high per-glimpse accuracy doesn't translate into good OOD-N map
+                                # accuracy downstream.
 
 GEN_DIR="datasets/image_sets_curriculum"   # where dataset_generator.py actually writes (see note above)
 DEST_DIR="datasets/image_sets_min_max"     # where ventral.py actually looks
 mkdir -p "$DEST_DIR"
 
 LUM_LIST="[0.1, 0.4, 0.7, 0.3, 0.6, 0.9]"  # matches Python's str(list) repr, used in the generator's own filename
-SHAPES_DISTINCT="BCDEFGHJdistinct-0.3"
+if [ "$shape_diversity" = "2to7" ]; then
+  SHAPES_DISTINCT="BCDEFGHJdistinct-2to7"
+  diversity_flag="--distinctive_k_values 2 3 4 5 6 7"
+else
+  SHAPES_DISTINCT="BCDEFGHJdistinct-0.3"
+  diversity_flag="--distinctive=0.3 --not_all_equal_class_counts"
+fi
 COMMON="nl-0.74_${SHAPES_DISTINCT}_grid6_policy-cheat+jitter"
 
-echo "=== Generating ventral CNN training data: num${min_num}-${max_num}, train=${train_size}, test=${test_size}, n_glimpses=${n_glimpses} ==="
+echo "=== Generating ventral CNN training data: num${min_num}-${max_num}, train=${train_size}, test=${test_size}, n_glimpses=${n_glimpses}, shape_diversity=${shape_diversity} ==="
 
 for split in train test; do
   if [ "$split" = "train" ]; then size="$train_size"; seed=101; else size="$test_size"; seed=102; fi
@@ -45,7 +58,7 @@ for split in train test; do
   python3 datasets/dataset_generator.py --policy=cheat+jitter --polar --scaling=log \
     --luminances 0.1 0.4 0.7 0.3 0.6 0.9 --seed="$seed" --noise_level=0.74 --size="$size" \
     --shapes BCDEFGHJ --min_num="$min_num" --max_num="$max_num" --solarize --n_shapes=25 \
-    --grid=6 --n_glimpses="$n_glimpses" --distinctive=0.3 --not_all_equal_class_counts
+    --grid=6 --n_glimpses="$n_glimpses" $diversity_flag
 
   src="${GEN_DIR}/num${min_num}-${max_num}_${COMMON}_lum${LUM_LIST}_logpolar_${n_glimpses}_${size}"
   dest="${DEST_DIR}/num${min_num}-${max_num}_${COMMON}_lum${LUM_LIST}_logpolar_${n_glimpses}_${size}"

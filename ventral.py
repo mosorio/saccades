@@ -501,7 +501,7 @@ def get_dataframe(size, shapes_set, config, lums):
     # fname = f'toysets/toy_dataset_num{min_num}-{max_num}_nl-{noise_level}_diff{min_pass_count}-{max_pass_count}_{shapes_set}_{size}{tet}.pkl'
     # fname_notet = f'toysets/toy_dataset_num{min_num}-{max_num}_nl-{noise_level}_diff{min_pass_count}-{max_pass_count}_{shapes_set}_{size}'
     
-    distinctiveness = 'distinct-0.3'
+    distinctiveness = getattr(config, 'distinctiveness_tag', None) or 'distinct-0.3'
 
     # if config.distract:
     #     challenge = '_distract'
@@ -834,6 +834,10 @@ def get_config():
     parser.add_argument('--multiclass', action='store_true', default=False,
     help='If set, ventral output size is restricted to the training shapes only')
     parser.add_argument('--policy', type=str, default='humanlike')
+    parser.add_argument('--distinctiveness_tag', type=str, default=None,
+        help="Overrides the hardcoded 'distinct-0.3' tag in the dataset filename load_data() looks "
+             "for, e.g. 'distinct-2to7' to load a dataset generated with "
+             "dataset_generator.py --distinctive_k_values 2 3 4 5 6 7.")
     parser.add_argument('--target_norm', type=str, default='none', choices=['none', 'sum'],
         help="If 'sum', each glimpse's symbolic_shape evidence vector is relu'd then divided by "
              "its own row-sum (+ a small numerical eps) before being used as the MSE regression "
@@ -896,7 +900,8 @@ def main():
     data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_diff-{min_pass}-{max_pass}_grid{config.grid}_policy-{config.policy}_lum-{config.lums}_trainshapes-{shapes}{same}_{challenge}_{transform}{train_size}'
     train_desc = f'loss-{config.loss}_opt-{config.opt}_drop{drop}_{sort}{n_epochs}eps_rep{config.rep}'
     target_norm_tag = f'_targetnorm-{config.target_norm}' if getattr(config, 'target_norm', 'none') != 'none' else ''
-    base_name = f'{model_desc}_{data_desc}_{train_desc}{target_norm_tag}'
+    distinctiveness_tag_suffix = f'_{config.distinctiveness_tag}' if getattr(config, 'distinctiveness_tag', None) else ''
+    base_name = f'{model_desc}_{data_desc}_{train_desc}{target_norm_tag}{distinctiveness_tag_suffix}'
     config.base_name = base_name
 
     # make sure all results directories exist
