@@ -188,9 +188,10 @@ def get_config():
     parser.add_argument('--pass_penult', action='store_true', default=False, help='whether to pass the penultimate layer of the ventral stream instead of the 2d prediction layer')
     parser.add_argument('--act', type=str, default=None, help='which activation function to use')
     parser.add_argument('--mult', action='store_true', default=False, help='Whether to train model with multiplicative interactions')
-    parser.add_argument('--what_divisive_norm', type=str, default='none', choices=['none', 'fixed', 'learned'],
-        help="Divisive normalization on the raw content ('what') stream before its embedding: 'none' disables it, "
-             "'fixed' uses a constant semi-saturation constant, 'learned' makes it a trainable scalar.")
+    parser.add_argument('--what_divisive_norm', type=str, default='none', choices=['none', 'fixed', 'learned', 'layernorm'],
+        help="Normalization on the raw content ('what') stream before its embedding: 'none' disables it, "
+             "'fixed' uses a constant divisive semi-saturation constant, 'learned' makes it a trainable scalar, "
+             "'layernorm' applies per-example LayerNorm (corrects per-dimension mean/std shifts, not just scale).")
     parser.add_argument('--what_divisive_sigma', type=float, default=1.0, help='Semi-saturation constant for --what_divisive_norm.')
     parser.add_argument('--what_divisive_eps', type=float, default=1e-6, help='Numerical floor for --what_divisive_norm.')
     parser.add_argument('--rnn_type', type=str, default='vanilla', choices=['vanilla', 'gru', 'lstm'],
