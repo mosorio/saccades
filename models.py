@@ -537,10 +537,18 @@ class RNNClassifier2stream(nn.Module):
         # Divisive normalization on the raw content ('what') stream, applied
         # before its embedding into the RNN input. 'none' disables it entirely.
         what_divisive_norm = kwargs.get('what_divisive_norm', 'none')
-        if what_divisive_norm not in ('none', 'fixed', 'learned'):
-            raise ValueError(f"what_divisive_norm must be one of 'none', 'fixed', 'learned', got {what_divisive_norm!r}")
+        if what_divisive_norm not in ('none', 'fixed', 'learned', 'layernorm'):
+            raise ValueError(f"what_divisive_norm must be one of 'none', 'fixed', 'learned', 'layernorm', got {what_divisive_norm!r}")
         self.content_norm = None
-        if what_divisive_norm != 'none':
+        if what_divisive_norm == 'layernorm':
+            # Per-example mean/std normalization (with a learned affine rescale) over the content
+            # stream's own pix_size features, applied at the same insertion point as DivisiveNorm
+            # (before trimming/embedding). Unlike DivisiveNorm's single scalar rescale (x / (sigma +
+            # sum(x))), this corrects per-dimension mean AND std shifts independently, which is what
+            # cnn_glimpse_diagnostic.py measured actually differs between in-range and OOD-N fc2
+            # vectors -- a scalar rescale can't fix a per-dimension shift, this can.
+            self.content_norm = nn.LayerNorm(pix_size)
+        elif what_divisive_norm != 'none':
             self.content_norm = DivisiveNorm(
                 mode=what_divisive_norm,
                 sigma=kwargs.get('what_divisive_sigma', 1.0),
