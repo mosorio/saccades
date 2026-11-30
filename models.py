@@ -185,6 +185,10 @@ class PretrainedVentral(nn.Module):
         self.pass_penult =  kwargs['pass_penult']
         no_pretrain = kwargs['no_pretrain']
         penult_size = 10#8
+        # Real width of self.ventral's final classification layer (fc3/out) when NOT passing the
+        # penultimate layer -- e.g. 8 for our multiclass BCDEFGHJ checkpoints. Falls back to 2 (the
+        # legacy binary target-vs-distractor width) if map_classes isn't set.
+        self.n_shape_classes = kwargs.get('map_classes', None) or 2
         self.xy_size = kwargs['xy_sz'] if 'xy_sz' in kwargs.keys() else 2
 
         if self.train_on == 'xy':
@@ -192,7 +196,7 @@ class PretrainedVentral(nn.Module):
         elif self.pass_penult:
             shape_rep_len = penult_size
         else:
-            shape_rep_len = 2
+            shape_rep_len = self.n_shape_classes
             
         if self.finetune:
             drop = 0.4
@@ -253,16 +257,16 @@ class PretrainedVentral(nn.Module):
                     if self.pass_penult:
                         shape_rep = penult_ven.detach().clone()
                     else:
-                        shape_rep = shape_pred[:, :2].detach().clone()
+                        shape_rep = shape_pred[:, :self.n_shape_classes].detach().clone()
                         if self.ce:
-                            shape_rep = self.Softmax(shape_rep)            
+                            shape_rep = self.Softmax(shape_rep)
 
             else:
                 shape_pred, penult_ven = self.ventral(pix)
                 if self.pass_penult:
                     shape_rep = penult_ven
                 else:
-                    shape_rep = shape_pred[:, :2]
+                    shape_rep = shape_pred[:, :self.n_shape_classes]
                     if self.ce:
                             shape_rep = self.Softmax(shape_rep)
 

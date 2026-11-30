@@ -39,6 +39,11 @@ revisit_with_replacement="${23:-1}"  # must match make_curriculum_datasets.sh
 shuffle_glimpses="${24:-1}"          # 0 passes --no_shuffle_glimpses (collapses OOD-N accuracy a lot)
 logscale="${25:-1}"                  # must match make_curriculum_datasets.sh (part of the filename)
 what_divisive_sigma="${26:-1.0}"     # only relevant if what_divisive_norm != none; see note above
+pass_penult="${27:-1}"               # 1 (default): pass the CNN's fc2 (penultimate, uninterpretable
+                                      # hidden layer). 0: pass fc3/out instead (the 8-way classification
+                                      # layer, semantically analogous to the symbolic evidence vector --
+                                      # the only layer with a direct, interpretable per-shape-class
+                                      # ground truth target during CNN pretraining).
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -65,6 +70,7 @@ echo "revisit_with_replacement=$revisit_with_replacement"
 echo "shuffle_glimpses=$shuffle_glimpses"
 echo "logscale=$logscale"
 echo "what_divisive_sigma=$what_divisive_sigma"
+echo "pass_penult=$pass_penult"
 
 if [ ! -f "$ventral_path" ]; then
   echo "ERROR: ventral checkpoint not found at: $ventral_path" >&2
@@ -103,10 +109,14 @@ logscale_flag=""
 if [ "$logscale" = "1" ]; then
   logscale_flag="--logscale"
 fi
+pass_penult_flag=""
+if [ "$pass_penult" = "1" ]; then
+  pass_penult_flag="--pass_penult"
+fi
 
 python3 main.py \
   --head=map --task_type="$task" --curriculum="$curriculum" \
-  --shape_input=logpolar --model_type=pretrained_ventral-cnn-mse --ventral="$ventral_path" --pass_penult \
+  --shape_input=logpolar --model_type=pretrained_ventral-cnn-mse --ventral="$ventral_path" $pass_penult_flag \
   --train_on=both --h_size="$h_size" \
   --what_divisive_norm="$what_divisive_norm" --what_divisive_sigma="$what_divisive_sigma" \
   --class_weights_type="$class_weights_type" --abs_weight_fn="$abs_weight_fn" \
