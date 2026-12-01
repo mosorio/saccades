@@ -35,6 +35,11 @@ shape_diversity="${6:-fixed2}"  # 'fixed2' (default): exactly 2 distinct shape c
                                 # diversity (vs. the curriculum task it feeds into) explains why its
                                 # high per-glimpse accuracy doesn't translate into good OOD-N map
                                 # accuracy downstream.
+noise_level="${7:-0.74}"       # Gaussian jitter std applied to each glimpse's crop coordinate
+                                # during CNN pretraining data generation. 0.74 matches the original
+                                # paper recipe; 0 removes this noise source entirely -- the symbolic
+                                # pipeline has no analogous "CNN training-crop jitter" step, so this
+                                # is an extra noise source our pixel pipeline alone carries.
 
 GEN_DIR="datasets/image_sets_curriculum"   # where dataset_generator.py actually writes (see note above)
 DEST_DIR="datasets/image_sets_min_max"     # where ventral.py actually looks
@@ -48,15 +53,15 @@ else
   SHAPES_DISTINCT="BCDEFGHJdistinct-0.3"
   diversity_flag="--distinctive=0.3 --not_all_equal_class_counts"
 fi
-COMMON="nl-0.74_${SHAPES_DISTINCT}_grid6_policy-cheat+jitter"
+COMMON="nl-${noise_level}_${SHAPES_DISTINCT}_grid6_policy-cheat+jitter"
 
-echo "=== Generating ventral CNN training data: num${min_num}-${max_num}, train=${train_size}, test=${test_size}, n_glimpses=${n_glimpses}, shape_diversity=${shape_diversity} ==="
+echo "=== Generating ventral CNN training data: num${min_num}-${max_num}, train=${train_size}, test=${test_size}, n_glimpses=${n_glimpses}, shape_diversity=${shape_diversity}, noise_level=${noise_level} ==="
 
 for split in train test; do
   if [ "$split" = "train" ]; then size="$train_size"; seed=101; else size="$test_size"; seed=102; fi
 
   python3 datasets/dataset_generator.py --policy=cheat+jitter --polar --scaling=log \
-    --luminances 0.1 0.4 0.7 0.3 0.6 0.9 --seed="$seed" --noise_level=0.74 --size="$size" \
+    --luminances 0.1 0.4 0.7 0.3 0.6 0.9 --seed="$seed" --noise_level="$noise_level" --size="$size" \
     --shapes BCDEFGHJ --min_num="$min_num" --max_num="$max_num" --solarize --n_shapes=25 \
     --grid=6 --n_glimpses="$n_glimpses" $diversity_flag
 
