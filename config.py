@@ -225,9 +225,16 @@ def get_config():
     parser.add_argument('--lr', type=float, default=None,
         help='Learning rate. If omitted, falls back to the hardcoded per-optimizer default in trainers.py '
              '(0.01 for SGD, 0.001 for Adam) -- unchanged from before this flag was wired up.')
-    parser.add_argument('--lr_schedule', type=str, default='step', choices=['step', 'flat'],
+    parser.add_argument('--lr_schedule', type=str, default='step', choices=['step', 'flat', 'cosine_warmup'],
         help="'step': StepLR decay (x0.7 every n_epochs/20 epochs, reaching ~0.0008x the starting LR by "
-             "the end regardless of how many epochs are requested). 'flat': no decay, constant LR throughout.")
+             "the end regardless of how many epochs are requested). 'flat': no decay, constant LR throughout. "
+             "'cosine_warmup': linear warmup from ~0 to the full LR over --warmup_epochs, then cosine decay to "
+             "0 by the final epoch -- intended to avoid the late-training instability a flat LR can cause once "
+             "the loss landscape is very flat (observed concretely: a pass_penult run's StrictAcc peaked at "
+             "0.835 around epoch 488 then collapsed to 0.572 by epoch 497 under a flat LR, with train loss "
+             "getting worse over the same epochs -- an optimization instability, not ordinary overfitting).")
+    parser.add_argument('--warmup_epochs', type=int, default=None,
+        help="Only used when --lr_schedule=cosine_warmup. Defaults to 5%% of --n_epochs (minimum 1) if omitted.")
     # parser.add_argument('--map_neg_w', type=float, default=0.1, help='Weight for absent shape channels in the map loss.')
     # parser.add_argument('--map_focal_gamma', type=float, default=2.0, help='Focal loss gamma for the per-shape map BCE.')
 

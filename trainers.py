@@ -1,3 +1,4 @@
+import math
 import os
 import numpy as np
 import pandas as pd
@@ -13,7 +14,7 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 from torch.optim import SGD, Adam, AdamW
-from torch.optim.lr_scheduler import StepLR, ReduceLROnPlateau
+from torch.optim.lr_scheduler import StepLR, ReduceLROnPlateau, LambdaLR
 
 from utils import Timer
 from map_diagnostic import compute_map_metrics
@@ -183,12 +184,30 @@ class Trainer():
         # Set up optimizer and scheduler
         lr_schedule = getattr(config, 'lr_schedule', 'step')
         custom_lr = getattr(config, 'lr', None)
+
+        def make_scheduler(optimizer):
+            if lr_schedule == 'flat':
+                return None
+            if lr_schedule == 'cosine_warmup':
+                warmup_epochs = getattr(config, 'warmup_epochs', None)
+                if warmup_epochs is None:
+                    warmup_epochs = max(1, round(0.05 * config.n_epochs))
+                total_epochs = config.n_epochs
+
+                def lr_lambda(epoch):
+                    if epoch < warmup_epochs:
+                        return (epoch + 1) / warmup_epochs
+                    progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
+                    return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+
+                return LambdaLR(optimizer, lr_lambda)
+            return StepLR(optimizer, step_size=config.n_epochs/20, gamma=0.7)
+
         if config.opt == 'SGD':
             start_lr = custom_lr if custom_lr is not None else 0.01
             mom = 0.9
             self.optimizer = SGD(model.parameters(), lr=start_lr, momentum=mom, weight_decay=config.wd)
-            # scheduler = StepLR(opt, step_size=n_epochs/10, gamma=0.7)
-            self.scheduler = None if lr_schedule == 'flat' else StepLR(self.optimizer, step_size=config.n_epochs/20, gamma=0.7)
+            self.scheduler = make_scheduler(self.optimizer)
             # self.scheduler = ReduceLROnPlateau(self.optimizer, 'min', verbose=True, patience=2) # if applied on loss
             # self.scheduler = ReduceLROnPlateau(self.optimizer, 'max', verbose=True, patience=2) # if applied on acc
         elif config.opt == 'Adam':
@@ -197,7 +216,7 @@ class Trainer():
             # amsgrad=False (PyTorch's default) to match the small model's AdamW call, which
             # passes no amsgrad kwarg.
             self.optimizer = AdamW(model.parameters(), weight_decay=config.wd, amsgrad=False, lr=start_lr)
-            self.scheduler = None if lr_schedule == 'flat' else StepLR(self.optimizer, step_size=config.n_epochs/20, gamma=0.7)
+            self.scheduler = make_scheduler(self.optimizer)
         else:
             print('Selected optimizer not implemented')
             exit()
