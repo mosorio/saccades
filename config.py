@@ -235,6 +235,14 @@ def get_config():
              "getting worse over the same epochs -- an optimization instability, not ordinary overfitting).")
     parser.add_argument('--warmup_epochs', type=int, default=None,
         help="Only used when --lr_schedule=cosine_warmup. Defaults to 5%% of --n_epochs (minimum 1) if omitted.")
+    parser.add_argument('--lr_decay_start_frac', type=float, default=None,
+        help="Only used when --lr_schedule=cosine_warmup. Fraction of --n_epochs at which the cosine "
+             "taper begins (LR held at its full warmed-up value before this point). Defaults to 0.85 "
+             "if omitted -- i.e. only the last 15%% of training decays.")
+    parser.add_argument('--grad_clip_norm', type=float, default=2.0,
+        help="Max gradient norm for nn.utils.clip_grad_norm_, applied every training step. 2.0 matches "
+             "the long-standing hardcoded value; lower it (e.g. 0.5-1.0) to test whether a tighter clip "
+             "prevents the periodic single-epoch StrictAcc collapses seen even with the default.")
     # parser.add_argument('--map_neg_w', type=float, default=0.1, help='Weight for absent shape channels in the map loss.')
     # parser.add_argument('--map_focal_gamma', type=float, default=2.0, help='Focal loss gamma for the per-shape map BCE.')
 

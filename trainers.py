@@ -181,6 +181,8 @@ class Trainer():
         self.criterion_bce_map = nn.BCEWithLogitsLoss()
         self.criterion_bce_map_noreduce = nn.BCEWithLogitsLoss(reduction='none')
 
+        self.grad_clip_norm = getattr(config, 'grad_clip_norm', 2.0)
+
         # Set up optimizer and scheduler
         lr_schedule = getattr(config, 'lr_schedule', 'step')
         custom_lr = getattr(config, 'lr', None)
@@ -193,11 +195,25 @@ class Trainer():
                 if warmup_epochs is None:
                     warmup_epochs = max(1, round(0.05 * config.n_epochs))
                 total_epochs = config.n_epochs
+                # Hold the full LR from the end of warmup until decay_start_frac * n_epochs, THEN
+                # cosine-taper to 0 over the remaining window. A plain warmup->cosine-over-everything
+                # schedule decays too early for this task: OOD-N StrictAcc keeps climbing steeply past
+                # epoch 300-400 under a flat LR, so decaying across the whole back half starves the
+                # model of the optimization pressure it needs exactly when it needs it most (observed:
+                # a cosine_warmup run with no hold plateaued at 0.644 vs. flat LR's transient 0.835
+                # peak). Holding near-full LR longer, and only tapering at the very end, aims to keep
+                # that late-training capacity while still damping the flat-LR run's late collapse.
+                decay_start_frac = getattr(config, 'lr_decay_start_frac', None)
+                if decay_start_frac is None:
+                    decay_start_frac = 0.85
+                decay_start_epoch = max(warmup_epochs, round(decay_start_frac * total_epochs))
 
                 def lr_lambda(epoch):
                     if epoch < warmup_epochs:
                         return (epoch + 1) / warmup_epochs
-                    progress = (epoch - warmup_epochs) / max(1, total_epochs - warmup_epochs)
+                    if epoch < decay_start_epoch:
+                        return 1.0
+                    progress = (epoch - decay_start_epoch) / max(1, total_epochs - decay_start_epoch)
                     return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
 
                 return LambdaLR(optimizer, lr_lambda)
@@ -1856,7 +1872,7 @@ class Trainer():
                     shape_epoch_loss += -1
 
                 loss.backward()
-                nn.utils.clip_grad_norm_(self.model.parameters(), 2)
+                nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
                 self.optimizer.step()
 
                 epoch_loss += loss.item()
@@ -1991,7 +2007,7 @@ class Trainer():
     #         #             print(f'{name}:\t\t{layer.grad.norm().item():.4f}')
     #         #         else:
     #         #             print(f'{name}:\t\tgrad is None')
-    #         nn.utils.clip_grad_norm_(self.model.parameters(), 2)
+    #         nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
     #         self.optimizer.step()
 
     #         correct += pred.eq(target.view_as(pred)).sum().item()
@@ -2859,7 +2875,7 @@ class RecurrentTrainer(Trainer):
             #         else:
             #             print(f'{name}:\t\tgrad is None')
             
-            nn.utils.clip_grad_norm_(self.model.parameters(), 2)
+            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
             self.optimizer.step()
 
             correct += pred.eq(target.view_as(pred)).sum().item()
@@ -3027,7 +3043,7 @@ class TorchRNNTrainer(Trainer):
             loss, num_loss, map_loss, map_loss_to_add = losses
 
             loss.backward()
-            nn.utils.clip_grad_norm_(self.model.parameters(), 2)
+            nn.utils.clip_grad_norm_(self.model.parameters(), self.grad_clip_norm)
             self.optimizer.step()
 
             correct += pred.eq(target.view_as(pred)).sum().item()

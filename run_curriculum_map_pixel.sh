@@ -44,6 +44,13 @@ pass_penult="${27:-1}"               # 1 (default): pass the CNN's fc2 (penultim
                                       # layer, semantically analogous to the symbolic evidence vector --
                                       # the only layer with a direct, interpretable per-shape-class
                                       # ground truth target during CNN pretraining).
+grad_clip_norm="${28:-2.0}"          # max gradient norm (nn.utils.clip_grad_norm_). Lower (e.g. 0.5-1.0)
+                                      # to test whether tighter clipping prevents the periodic
+                                      # single-epoch StrictAcc collapses seen even at the default.
+warmup_epochs="${29:-}"              # only used when lr_schedule=cosine_warmup. Empty -> Python default
+                                      # (5% of n_epochs).
+lr_decay_start_frac="${30:-}"        # only used when lr_schedule=cosine_warmup. Empty -> Python default
+                                      # (0.85 -- hold full LR until 85% through, taper over the last 15%).
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -71,6 +78,9 @@ echo "shuffle_glimpses=$shuffle_glimpses"
 echo "logscale=$logscale"
 echo "what_divisive_sigma=$what_divisive_sigma"
 echo "pass_penult=$pass_penult"
+echo "grad_clip_norm=$grad_clip_norm"
+echo "warmup_epochs=$warmup_epochs"
+echo "lr_decay_start_frac=$lr_decay_start_frac"
 
 if [ ! -f "$ventral_path" ]; then
   echo "ERROR: ventral checkpoint not found at: $ventral_path" >&2
@@ -113,6 +123,14 @@ pass_penult_flag=""
 if [ "$pass_penult" = "1" ]; then
   pass_penult_flag="--pass_penult"
 fi
+warmup_flag=""
+if [ -n "$warmup_epochs" ]; then
+  warmup_flag="--warmup_epochs=$warmup_epochs"
+fi
+decay_start_flag=""
+if [ -n "$lr_decay_start_frac" ]; then
+  decay_start_flag="--lr_decay_start_frac=$lr_decay_start_frac"
+fi
 
 python3 main.py \
   --head=map --task_type="$task" --curriculum="$curriculum" \
@@ -121,6 +139,7 @@ python3 main.py \
   --what_divisive_norm="$what_divisive_norm" --what_divisive_sigma="$what_divisive_sigma" \
   --class_weights_type="$class_weights_type" --abs_weight_fn="$abs_weight_fn" \
   --rnn_type="$rnn_type" $layernorm_flag --opt="$opt" --lr_schedule="$lr_schedule" $encoder_flag $lr_flag $joint_flag \
+  $warmup_flag $decay_start_flag --grad_clip_norm="$grad_clip_norm" \
   --train_shapes BCDEFGHJ --test_shapes BCDEFGHJ \
   --n_glimpses=22 --grid=6 --noise_level=$noise_level --polar --scaling=log \
   --luminances 0.1 0.4 0.7 \
