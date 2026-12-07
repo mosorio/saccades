@@ -152,6 +152,7 @@ class Trainer():
         self.current_map_f1 = 0
         self.head_mode = getattr(config, 'head', 'relational')
         self.n_shapes = getattr(config, 'map_shape_count', 8) + 1
+        self.map_head_type = getattr(config, 'map_head_type', 'joint')
         self.n_max= config.max_num
         self.n_min= config.min_num
         self.count_mode = getattr(config, 'count_mode', 'total')
@@ -583,11 +584,97 @@ class Trainer():
             present_loss.item(),
             absent_loss.item(),
         )
-    
+
+    def _presence_map_loss_and_f1(self, map_logits, map_targets):
+        """
+        map_logits : [B, C, M] -- channel 0 is PresenceMapHead's raw presence logit (high = present),
+                     channels 1..C-1 are per-shape value logits. Note this is the OPPOSITE polarity of
+                     MapHead's channel 0 (one option -- absence -- in a joint softmax, high = absent).
+        map_targets: [B, C, M] -- same one-hot-over-(absence + shapes) convention loaders.py already
+                     produces for _map_loss_bce_ce_and_f1 (channel 0 = 1 if the slot is absent).
+
+        Presence is trained with its own BCE (against the existing absence target, sign-flipped to a
+        presence target); value is trained with CE over the real shape classes, masked to slots the
+        target says are actually present (a wrong shape guess on a correctly-absent slot isn't
+        penalized). Metrics are computed by reassembling a MapHead-equivalent logits tensor (channel 0
+        negated back to absence polarity) and reusing the exact same sigmoid-threshold metric formulas
+        as _map_loss_bce_ce_and_f1, so StrictAcc/PresenceAcc/etc. stay directly comparable across head
+        types.
+        """
+        B, C, M = map_logits.shape
+
+        presence_logit = map_logits[:, 0, :]                        # [B, M], high = present
+        value_logits = map_logits[:, 1:, :]                         # [B, C-1, M]
+        absence_target = map_targets[:, 0, :].float()               # [B, M], 1 = absent
+        presence_target = 1.0 - absence_target                      # [B, M], 1 = present
+
+        presence_bce = F.binary_cross_entropy_with_logits(presence_logit, presence_target)
+
+        value_target_idx = map_targets[:, 1:, :].argmax(dim=1)      # [B, M], shape class per slot
+        value_ce_per_elem = F.cross_entropy(
+            value_logits.permute(0, 2, 1).reshape(B * M, C - 1),
+            value_target_idx.reshape(B * M),
+            reduction='none',
+        ).view(B, M)
+        value_ce = (value_ce_per_elem * presence_target).sum() / presence_target.sum().clamp_min(1e-8)
+
+        total_loss = self.bce_weight * presence_bce + self.ce_weight * value_ce
+
+        # Reassemble a MapHead-equivalent logits tensor (channel 0 = absence polarity) so the exact
+        # same metric formulas as _map_loss_bce_ce_and_f1 apply unchanged.
+        joint_equivalent_logits = torch.cat((-presence_logit.unsqueeze(1), value_logits), dim=1)
+
+        with torch.no_grad():
+            probs = torch.sigmoid(joint_equivalent_logits)
+            preds = (probs > 0.5).long()
+
+            tp = (preds * map_targets).sum(dim=(0, 2)).float()
+            fp = (preds * (1 - map_targets)).sum(dim=(0, 2)).float()
+            fn = ((1 - preds) * map_targets).sum(dim=(0, 2)).float()
+            tn = ((1 - preds) * (1 - map_targets)).sum(dim=(0, 2)).float()
+
+            precision   = tp / (tp + fp + 1e-8)
+            recall      = tp / (tp + fn + 1e-8)
+            specificity = tn / (tn + fp + 1e-8)
+            f1_per_c    = 2 * precision * recall / (precision + recall + 1e-8)
+            map_f1 = f1_per_c.mean().item() * 100.0
+
+            per_shape_acc = (preds == map_targets).float().mean(dim=(0, 2)).cpu().numpy()
+            strict_correct = (preds == map_targets).all(dim=2).float().mean(dim=0).cpu().numpy()
+
+            present = (map_targets.sum(dim=2) > 0).float()
+            present_mask = (present > 0).unsqueeze(-1).float()
+            absent_mask = 1.0 - present_mask
+            per_elem = F.binary_cross_entropy_with_logits(joint_equivalent_logits, map_targets.float(), reduction='none')
+            per_shape_loss = per_elem.mean(dim=(0, 2))
+            denom_present = (present.sum() * M).clamp_min(1e-8)
+            denom_absent = (((B * C) - present.sum()) * M).clamp_min(1e-8)
+            present_loss = (per_elem * present_mask).sum() / denom_present
+            absent_loss = (per_elem * absent_mask).sum() / denom_absent
+
+        return (
+            total_loss,
+            map_f1,
+            per_shape_loss,
+            per_shape_acc,
+            strict_correct,
+            recall.cpu().numpy(),
+            specificity.cpu().numpy(),
+            precision.cpu().numpy(),
+            present_loss.item(),
+            absent_loss.item(),
+        )
+
+
     def _map_logits_for_metrics(self, map_logits):
         logits = map_logits.detach().clone()
         if self.map_mode == "fixed_absence":
             logits[:, 0, :] = self.fixed_absence_alpha
+        if self.map_head_type == "presence":
+            # Channel 0 is a presence logit (high = present) here, the opposite polarity of the
+            # absence-polarity channel 0 every other map_mode/compute_map_metrics call expects
+            # (high = absent). Negate so downstream metric code stays unchanged.
+            logits[:, 0, :] = -logits[:, 0, :]
         return logits
 
     def train_network(self):
@@ -1382,10 +1469,14 @@ class Trainer():
 
                 # MAP BCE (shared by 'counting' and 'map' heads)
                 (map_loss, map_f1, per_shape_loss, per_shape_map_acc, per_shape_map_strict_acc, per_shape_precision,
-                 per_shape_recall, per_shape_spec, present_loss, absent_loss) = self._map_loss_bce_ce_and_f1(last_map_logits, all_loc)
+                 per_shape_recall, per_shape_spec, present_loss, absent_loss) = (
+                    self._presence_map_loss_and_f1(last_map_logits, all_loc) if self.map_head_type == "presence"
+                    else self._map_loss_bce_ce_and_f1(last_map_logits, all_loc))
 
                 logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
-                fn = "sigmoid" if self.map_mode == "bce" else "softmax"
+                # presence head: value channels are independent per-slot sigmoid decisions (matching
+                # how _presence_map_loss_and_f1 computes its own preds), not a joint softmax over C.
+                fn = "sigmoid" if (self.map_mode == "bce" or self.map_head_type == "presence") else "softmax"
                 batch_metrics = compute_map_metrics(
                     logits_for_metrics.cpu().numpy(),
                     all_loc.detach().cpu().numpy(),
@@ -1788,10 +1879,14 @@ class Trainer():
             if counting or map_only:
                 # --- MAP loss: BCE on per-shape maps [B,S,M] --- (shared by 'counting' and 'map' heads)
                 (map_loss, map_f1, per_shape_loss, per_shape_map_acc, per_shape_map_strict_acc, per_shape_precision,
-                per_shape_recall, per_shape_spec, present_loss, absent_loss) = self._map_loss_bce_ce_and_f1(last_map_logits, locations)
+                per_shape_recall, per_shape_spec, present_loss, absent_loss) = (
+                    self._presence_map_loss_and_f1(last_map_logits, locations) if self.map_head_type == "presence"
+                    else self._map_loss_bce_ce_and_f1(last_map_logits, locations))
 
                 logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
-                fn = "sigmoid" if self.map_mode == "bce" else "softmax"
+                # presence head: value channels are independent per-slot sigmoid decisions (matching
+                # how _presence_map_loss_and_f1 computes its own preds), not a joint softmax over C.
+                fn = "sigmoid" if (self.map_mode == "bce" or self.map_head_type == "presence") else "softmax"
                 batch_metrics = compute_map_metrics(
                     logits_for_metrics.cpu().numpy(),
                     locations.detach().cpu().numpy(),

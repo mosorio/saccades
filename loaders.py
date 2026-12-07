@@ -7,9 +7,35 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 import torch
-from torch.utils.data import TensorDataset, DataLoader
+from torch.utils.data import TensorDataset, DataLoader, Dataset
 
 from datasets.curriculum_paths import build_curriculum_filename, resolve_active_n_total_values
+
+
+class ResampledTensorDataset(Dataset):
+    """Drop-in analogue of torch.utils.data.TensorDataset for --coverage_resamples > 1: tensors
+    at `resampled_indices` carry an extra 'resample' axis right after the batch axis (N, R, ...);
+    every access independently picks one resample index (random.randrange -- not torch's RNG, so
+    it doesn't interact with DataLoader worker seeding) for those tensors only. Tensors not in
+    resampled_indices are indexed normally (N, ...). Output tuple order matches the input
+    `tensors` order exactly, so a call site can swap TensorDataset(*tensors) for
+    ResampledTensorDataset(tensors, resampled_indices) with no other changes needed downstream."""
+
+    def __init__(self, tensors, resampled_indices):
+        self.tensors = list(tensors)
+        self.resampled_indices = set(resampled_indices)
+        self.n = self.tensors[0].shape[0]
+        self.n_resamples = self.tensors[next(iter(self.resampled_indices))].shape[1]
+
+    def __len__(self):
+        return self.n
+
+    def __getitem__(self, idx):
+        r = random.randrange(self.n_resamples)
+        return tuple(
+            t[idx, r] if i in self.resampled_indices else t[idx]
+            for i, t in enumerate(self.tensors)
+        )
 
 
 def get_dataset(size, shapes_set, config, lums, solarize, pair_group):
@@ -137,6 +163,14 @@ def get_curriculum_dataset(config, dataset_split, test_condition=None):
     trunc = 'trunc' if config.truncate else ''
     logscale = '_logscale' if config.logscale else ''
     revisit = '_revisitwr' if getattr(config, 'revisit_with_replacement', False) else ''
+    multifield = '_multifield' if getattr(config, 'symbolic_target_format', 'flat') == 'multifield' else ''
+    coverage = f'_covpartial{config.coverage_f_max}' if getattr(config, 'coverage', 'full') == 'partial' else ''
+    variable_t = '_varT' if getattr(config, 'timesteps', 'fixed') == 'variable' else ''
+    coverage_resamples = (
+        f'_covresamp{config.coverage_resamples}'
+        if getattr(config, 'coverage', 'full') == 'partial' and getattr(config, 'coverage_resamples', 1) > 1
+        else ''
+    )
 
     active_n_total_values = resolve_active_n_total_values(
         config.train_n_total_values_list, config.test_n_total_values_list,
@@ -160,6 +194,10 @@ def get_curriculum_dataset(config, dataset_split, test_condition=None):
         trunc=trunc,
         logscale=logscale,
         revisit=revisit,
+        multifield=multifield,
+        coverage=coverage,
+        variable_t=variable_t,
+        coverage_resamples=coverage_resamples,
     )
 
     if not os.path.exists(fname + '.nc'):
@@ -246,14 +284,37 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
     ### SHAPE LABEL ###
     # dataset['shape1'] = dataset['shape']
     # shape_array = dataset['shape'].values
-    if 'human' in shape_format:
+    multifield_active = getattr(config, 'symbolic_target_format', 'flat') == 'multifield'
+    # --coverage_resamples > 1: 'xy_coords_resamples' (and the matching symbolic_shape(_multifield)
+    # _resamples fields) carry an extra 'resample' axis right after the image axis -- a finite
+    # precomputed pool of independently-drawn glimpse sequences of the same scene (see
+    # dataset_generator.py's generate_one_example). ResampledTensorDataset below picks one
+    # index at random per access, approximating re-drawing the partial-coverage exclusion set
+    # and glimpse order every epoch within this project's generate-once architecture.
+    resamples_active = (
+        getattr(config, 'coverage', 'full') == 'partial'
+        and getattr(config, 'coverage_resamples', 1) > 1
+        and 'xy_coords_resamples' in dataset
+    )
+    if multifield_active:
+        assert not config.sort, "config.sort is not supported together with --symbolic_target_format=multifield"
+        mf_field = 'symbolic_shape_multifield_resamples' if resamples_active else 'symbolic_shape_multifield'
+        mf_array = dataset[mf_field].values  # (image, [resample,] glimpse, field, character)
+        if resamples_active:
+            nex_mf, n_res_mf, n_gl_mf, n_fields_mf, n_char_mf = mf_array.shape
+            shape_array = mf_array.reshape(nex_mf, n_res_mf, n_gl_mf, n_fields_mf * n_char_mf)
+        else:
+            nex_mf, n_gl_mf, n_fields_mf, n_char_mf = mf_array.shape
+            shape_array = mf_array.reshape(nex_mf, n_gl_mf, n_fields_mf * n_char_mf)
+    elif 'human' in shape_format:
         try:
             shape_array = dataset['symbolic_shape_humanlike'].values
         except:
             print('Shape vector incorrect. Be sure youre not using it')
             shape_array = dataset['symbolic_shape'].values
     else:
-        shape_array = dataset['symbolic_shape'].values
+        assert not (resamples_active and config.sort), "config.sort is not supported together with --coverage_resamples"
+        shape_array = dataset['symbolic_shape_resamples'].values if resamples_active else dataset['symbolic_shape'].values
     if config.sort:
         shape_arrayA = shape_array[:, :, 0] # Distractor
         shape_array_rest = shape_array[:, :, 1:] # Everything else
@@ -510,11 +571,13 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
                             xy_array[half_idx[::2]] = free[half_idx[::2]]
                             xy_array[half_idx[1::2]] = fixed[half_idx[1::2]]
                     else:
-                        xy_array = dataset['glimpse_coords_scaled'].values # scaled to [0, 1] from the pixel coordinates
+                        xy_field = 'glimpse_coords_scaled_resamples' if resamples_active else 'glimpse_coords_scaled'
+                        xy_array = dataset[xy_field].values # scaled to [0, 1] from the pixel coordinates
                 if misalign:
                     # shuffle the sequence order of the glimpse positions so that they are misaligned with the glimpse contents
                     # shuffle each sequence separately so that the mapping is not consistent
                     # size should be nex, seq_len, 2
+                    assert not resamples_active, "misalign is not supported together with --coverage_resamples"
                     for i in range(nex):
                         new_order = np.random.permutation(n_glimpses)
                         xy_array[i] = xy_array[i, new_order, :]
@@ -551,10 +614,17 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
     #     dset = TensorDataset(index, xy, shape_input, count_num, dist_num, count_loc, shape_label, pass_count)
     elif model_type == 'map2num_decoder':
         dset = TensorDataset(index, count_loc, count_num, dist_num, count_loc, pass_count)
-    else:  
-        dset = TensorDataset(index, input, count_num, dist_num, count_loc, shape_label, pass_count,
-                             object_coords, shape_map, locations_class_min, locations_class_max,
-                             numerosity_min_tensor, numerosity_max_tensor)
+    else:
+        tensors = (index, input, count_num, dist_num, count_loc, shape_label, pass_count,
+                   object_coords, shape_map, locations_class_min, locations_class_max,
+                   numerosity_min_tensor, numerosity_max_tensor)
+        if resamples_active:
+            # input (idx 1) and shape_label (idx 5) carry the resample axis built above;
+            # everything else (counts, map targets, ...) is the same regardless of which
+            # glimpses were taken, so stays indexed normally.
+            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5})
+        else:
+            dset = TensorDataset(*tensors)
         # dset = TensorDataset(input, count_num, dist_num, count_loc, shape_label, pass_count)
         # dset = TensorDataset(input, target, all_loc, shape_label, pass_count)
         # dset = TensorDataset(input, target, true_loc, None, shape_label, pass_count)

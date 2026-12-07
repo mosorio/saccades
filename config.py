@@ -57,10 +57,21 @@ def get_base_name(config):
     else:
         sme_tag = ''
 
+    map_head_type = getattr(config, 'map_head_type', 'joint')
+    mht_tag = f'_mht-{map_head_type}' if map_head_type != 'joint' else ''
+    symbolic_target_format = getattr(config, 'symbolic_target_format', 'flat')
+    stf_tag = f'_stf-{symbolic_target_format}' if symbolic_target_format != 'flat' else ''
+    coverage = getattr(config, 'coverage', 'full')
+    cov_tag = f'_cov-partial{getattr(config, "coverage_f_max", 0.5)}' if coverage == 'partial' else ''
+    revisit_tag = '_revisitwr' if getattr(config, 'revisit_with_replacement', False) else ''
+    timesteps_tag = '_varT' if getattr(config, 'timesteps', 'fixed') == 'variable' else ''
+    coverage_resamples = getattr(config, 'coverage_resamples', 1)
+    resamp_tag = f'_covresamp{coverage_resamples}' if coverage == 'partial' and coverage_resamples > 1 else ''
+
     # model_desc = f'{model_type}{detach}{act}{pretrain}_hsize-{config.h_size}_input-{train_on}{kernel}_{config.shape_input}'
-    model_desc = f'{model_type}{detach}{pretrain}_hsize-{config.h_size}_input-{train_on}_{config.shape_input}{rnn_tag}{wdn_tag}{sme_tag}'
+    model_desc = f'{model_type}{detach}{pretrain}_hsize-{config.h_size}_input-{train_on}_{config.shape_input}{rnn_tag}{wdn_tag}{sme_tag}{mht_tag}'
     # data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_grid{config.grid}_policy-{policy}_trainshapes-{shapes}{same}_{challenge}_{transform}{n_glimpses}{train_size}'
-    data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_policy-{policy}_trainshapes-{shapes}{shape_distinctiveness}_{challenge}{curriculum_tag}_{transform}{n_glimpses}{misalign}{train_size}'
+    data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_policy-{policy}_trainshapes-{shapes}{shape_distinctiveness}_{challenge}{curriculum_tag}_{transform}{n_glimpses}{misalign}{revisit_tag}{stf_tag}{cov_tag}{timesteps_tag}{resamp_tag}{train_size}'
     # train_desc = f'loss-{use_loss}_niters-{n_iters}_{n_epochs}eps'
     withshape = '+shape' if config.learn_shape else ''
     lr_tag = '-flatlr' if getattr(config, 'lr_schedule', 'step') == 'flat' else ''
@@ -100,6 +111,11 @@ def get_config():
     parser.add_argument('--head', type=str, default='relational', choices=['relational', 'counting', 'map'],
         help="'map' is the primary slot-wise (S+1)-way map-prediction head, with no downstream count/relational readout attached.")
     parser.add_argument('--count_mode', type=str, default='total', choices=['total', 'per_shape'], help='How the counting head aggregates maps.')
+    parser.add_argument('--map_head_type', type=str, default='joint', choices=['joint', 'presence'],
+        help="Only used when --head=map. 'joint': MapHead's single (n_classes)-way softmax per slot "
+             "(absence is just another class option). 'presence': PresenceMapHead's separate presence "
+             "(BCE) + value (CE, masked to present slots) prediction -- see trainers.py's "
+             "_presence_map_loss_and_f1.")
     parser.add_argument('--map_mode', type=str, default='ce', choices=['bce', 'ce', 'both', 'fixed_absence'], help='Loss function to use for map prediction.')
     parser.add_argument('--bce_weight', type=float, default=1.0, help='Weight for BCE map loss when map_mode is both or bce_then_ce.')
     parser.add_argument('--ce_weight', type=float, default=1.0, help='Weight for CE map loss when map_mode is both or bce_then_ce.')
@@ -155,6 +171,31 @@ def get_config():
              'sidecar config and the reconstructed dataset filename (loaders.py) stay in sync '
              'with how datasets/dataset_generator.py built the file. See that file\'s own '
              '--revisit_with_replacement for the actual behavior.')
+    parser.add_argument('--symbolic_target_format', type=str, default='flat', choices=['flat', 'multifield'],
+        help='Dataset-generation-time flag, but also consumed at train time by loaders.py (which '
+             'dataset field/shape to read) and models.py (sh_sz). Must match how '
+             'datasets/dataset_generator.py built the file -- see that file\'s own '
+             '--symbolic_target_format for the actual behavior.')
+    parser.add_argument('--coverage', type=str, default='full', choices=['full', 'partial'],
+        help='Dataset-generation-time flag, inert at train time -- only read here so the '
+             'sidecar config and the reconstructed dataset filename (loaders.py) stay in sync '
+             'with how datasets/dataset_generator.py built the file. See that file\'s own '
+             '--coverage for the actual behavior.')
+    parser.add_argument('--coverage_f_max', type=float, default=0.5,
+        help='Only used when --coverage=partial. Dataset-generation-time flag, inert at train '
+             'time -- only read here so the reconstructed dataset filename (loaders.py) stays in '
+             'sync with how datasets/dataset_generator.py built the file.')
+    parser.add_argument('--timesteps', type=str, default='fixed', choices=['fixed', 'variable'],
+        help='Dataset-generation-time flag, inert at train time -- only read here so the '
+             'reconstructed dataset filename (loaders.py) stays in sync with how '
+             'datasets/dataset_generator.py built the file. See that file\'s own --timesteps '
+             'for the actual behavior.')
+    parser.add_argument('--coverage_resamples', type=int, default=1,
+        help='Only used when --coverage=partial. Dataset-generation-time flag, but also '
+             'consumed at train time by loaders.py: when >1, randomly picks one of the '
+             'precomputed resample variants per example on every access instead of always using '
+             'the same one -- see dataset_generator.py\'s own --coverage_resamples for how '
+             'they were generated.')
     parser.add_argument('--trim_what_input', action='store_true', default=False,
         help='Only used by RNNClassifier2stream with --small_model_encoder. Trims the "what" '
              'content vector fed to the joint encoder down to just the real shape classes '

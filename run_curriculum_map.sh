@@ -31,6 +31,49 @@ joint_hidden_size="${17:-}"  # space-separated layer widths for the small-model 
                               # e.g. "256 512" -- last width no longer has to equal h_size. Leave empty
                               # to use the default [256, h_size].
                               # Only has any effect when small_model_encoder=1.
+dry_run="${18:-0}"           # 1 to pass --dry_run (writes the sidecar config + base_name and exits,
+                              # skipping training entirely), 0 to actually train.
+wd="${19:-1e-5}"             # weight decay, matches the small model's decided AdamW default (1e-5);
+                              # config.py itself defaults to 0, which earlier runs used unintentionally.
+batch_size="${20:-1024}"     # matches the small model's decided batch size (1024);
+                              # config.py itself defaults to 512, which earlier runs used unintentionally.
+logscale="${21:-1}"          # MUST match the logscale value passed to make_curriculum_datasets.sh --
+                              # loaders.py reconstructs the dataset filename from config.logscale, so a
+                              # mismatch silently loads the WRONG (stale, differently-generated) file
+                              # instead of erroring. 1 to pass --logscale, 0 to omit it.
+what_symbolic_radius="${22:-0.665}"  # MUST match make_curriculum_datasets.sh's value too -- doesn't
+                                      # affect the filename, but the loaded data was generated at this
+                                      # radius, so the sidecar config should record the true value.
+noise_level="${23:-0}"       # MUST match make_curriculum_datasets.sh's value -- it IS part of the
+                              # dataset filename (nl-$noise_level), so a mismatch here silently loads
+                              # the wrong file. Default 0: exact/noiseless glimpse positions, matching
+                              # the small model's where_xy_noise_std=0.0 (see make_curriculum_datasets.sh).
+revisit_with_replacement="${24:-0}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of
+                                      # the dataset filename (_revisitwr), so a mismatch here silently
+                                      # loads the wrong file. 1 to pass --revisit_with_replacement, 0 to omit.
+shuffle_glimpses="${25:-1}"  # Training-time only, not part of the dataset filename. 1 (default) re-shuffles
+                             # the glimpse order every training batch (test() always uses the stored order --
+                             # a train/eval mismatch the small model doesn't have). 0 passes --no_shuffle_glimpses
+                             # to disable the train-time reshuffle and match the small model's behavior.
+trim_what_input="${26:-0}"  # Model-only, not part of the dataset filename. 1 passes --trim_what_input to
+                             # drop the always-zero padding from --n_shapes being wider than the real shape
+                             # count (e.g. 25 vs 8) before the joint encoder. 0 (default) keeps the legacy
+                             # full-width padded vector.
+map_head_type="${27:-joint}"  # joint (default) or presence -- train-time only, no dataset regen needed.
+symbolic_target_format="${28:-flat}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of
+                                       # the dataset filename (_multifield) and determines how loaders.py
+                                       # reads the file and how models.py sizes sh_sz. flat (default) or
+                                       # multifield.
+coverage="${29:-full}"       # MUST match make_curriculum_datasets.sh's value -- it IS part of the
+                              # dataset filename (_covpartial<f_max>) so a mismatch here silently loads
+                              # the wrong file. full (default) or partial.
+coverage_f_max="${30:-0.5}"  # MUST match make_curriculum_datasets.sh's value when coverage=partial --
+                              # also part of the dataset filename.
+timesteps="${31:-fixed}"     # MUST match make_curriculum_datasets.sh's value -- it IS part of the
+                              # dataset filename (_varT). fixed (default) or variable.
+coverage_resamples="${32:-1}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of the
+                                # dataset filename (_covresampN) and also consumed at train time:
+                                # >1 picks a random precomputed resample per access (loaders.py).
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -49,6 +92,20 @@ echo "lr_schedule=$lr_schedule"
 echo "small_model_encoder=$small_model_encoder"
 echo "lr=$lr"
 echo "joint_hidden_size=$joint_hidden_size"
+echo "wd=$wd"
+echo "batch_size=$batch_size"
+echo "logscale=$logscale"
+echo "what_symbolic_radius=$what_symbolic_radius"
+echo "noise_level=$noise_level"
+echo "revisit_with_replacement=$revisit_with_replacement"
+echo "shuffle_glimpses=$shuffle_glimpses"
+echo "trim_what_input=$trim_what_input"
+echo "map_head_type=$map_head_type"
+echo "symbolic_target_format=$symbolic_target_format"
+echo "coverage=$coverage"
+echo "coverage_f_max=$coverage_f_max"
+echo "timesteps=$timesteps"
+echo "coverage_resamples=$coverage_resamples"
 
 layernorm_flag=""
 if [ "$use_layernorm" = "1" ]; then
@@ -66,6 +123,35 @@ joint_flag=""
 if [ -n "$joint_hidden_size" ]; then
   joint_flag="--joint_hidden_size $joint_hidden_size"
 fi
+dry_run_flag=""
+if [ "$dry_run" = "1" ]; then
+  dry_run_flag="--dry_run"
+fi
+logscale_flag=""
+if [ "$logscale" = "1" ]; then
+  logscale_flag="--logscale"
+fi
+radius_flag=""
+if [ -n "$what_symbolic_radius" ]; then
+  radius_flag="--what_symbolic_radius=$what_symbolic_radius"
+fi
+revisit_flag=""
+if [ "$revisit_with_replacement" = "1" ]; then
+  revisit_flag="--revisit_with_replacement"
+fi
+shuffle_flag=""
+if [ "$shuffle_glimpses" = "0" ]; then
+  shuffle_flag="--no_shuffle_glimpses"
+fi
+trim_what_flag=""
+if [ "$trim_what_input" = "1" ]; then
+  trim_what_flag="--trim_what_input"
+fi
+target_format_flag="--symbolic_target_format=$symbolic_target_format"
+coverage_flag="--coverage=$coverage"
+coverage_f_max_flag="--coverage_f_max=$coverage_f_max"
+timesteps_flag="--timesteps=$timesteps"
+coverage_resamples_flag="--coverage_resamples=$coverage_resamples"
 
 python3 main.py \
   --head=map --task_type="$task" --curriculum="$curriculum" \
@@ -74,10 +160,10 @@ python3 main.py \
   --class_weights_type="$class_weights_type" --abs_weight_fn="$abs_weight_fn" \
   --rnn_type="$rnn_type" $layernorm_flag --opt="$opt" --lr_schedule="$lr_schedule" $encoder_flag $lr_flag $joint_flag \
   --train_shapes BCDEFGHJ --test_shapes BCDEFGHJ \
-  --n_glimpses=22 --grid=6 --noise_level=0.74 --polar --scaling=log \
+  --n_glimpses=22 --grid=6 --noise_level=$noise_level --polar --scaling=log \
   --luminances 0.1 0.4 0.7 \
   --curriculum_train_size="$train_size" --curriculum_test_size="$test_size" \
   --train_n_total_values 3 4 5 6 7 8 9 \
   --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
-  --min_num=3 --max_num=9 \
-  --n_epochs="$n_epochs" --seed="$seed"
+  --min_num=3 --max_num=9 --map_head_type="$map_head_type" \
+  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag

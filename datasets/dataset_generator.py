@@ -6,11 +6,17 @@ author: Jessica Thompson
 date: 2023-06-13
 """
 import os
+import sys
 from itertools import product
 import random
 from math import isclose
 import argparse
 import numpy as np
+
+# multifield_coverage.py lives at the repo root; this script's own directory (datasets/) is what
+# normally ends up on sys.path when run directly, not the repo root, so add it explicitly.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import multifield_coverage
 import pandas as pd
 import xarray as xr
 import torch
@@ -189,6 +195,17 @@ class DatasetGenerator:
         self.border = 6
         self.shape_holder = np.zeros((self.char_height, self.char_width))
         self.logscale = conf.logscale
+        self.multifield_cfg = multifield_coverage.glimpse_config({'type': 'multifield'})
+        # --coverage=partial exclusions must be recoverable under a *sparse* 5-field encoding
+        # (fovea + 1 ring x 4 sectors) as well as the actual 25-field one -- a harder, more
+        # conservative joint check than just the 25-field encoding alone.
+        self.coverage_check_cfgs = [
+            multifield_coverage.glimpse_config({
+                'type': 'multifield', 'fovea_plateau': 0.5, 'ring_centres': [1.0],
+                'n_sectors': 4, 'ring_outer_plateau': 4.0,
+            }),
+            self.multifield_cfg,
+        ]
         # global GRID, GRID_SIZE, CENTROID_ARRAY, POSSIBLE_CENTROIDS
         # global PIXEL_HEIGHT, PIXEL_WIDTH, MAP_SCALE_PIXEL
 
@@ -224,7 +241,9 @@ class DatasetGenerator:
         self.map_scale_pixel = {scaled:pixel for scaled,pixel in zip(self.possible_centroids, self.pixel_topleft)}
         self.grid_size = len(self.possible_centroids)
          
-    def get_xy_coords(self, numerosity, n_distract, noise_level, challenge, policy, config=None):
+    def get_xy_coords(self, numerosity, n_distract, noise_level, challenge, policy, config=None,
+                       shapes_set=None, distinctiveness=None, task_type=None, chosen_pair=None,
+                       forced_shape_assign=None, forced_objects2count=None, forced_distractors=None):
         """Randomly select n spatial locations and take noisy observations of them.
 
         Objects are placed on a grid within a 1x1 square. In the case of a 3x3
@@ -271,9 +290,11 @@ class DatasetGenerator:
             n_glimpses = self.n_glimpses
 
         n_symbols = len(self.possible_centroids)
-        # Randomly select where to place objects
+        # Randomly select where to place objects -- unless forced_objects2count/forced_distractors
+        # pin the scene layout to a prior call's (used by --coverage_resamples: independent
+        # glimpse-sequence/exclusion-set redraws of the SAME scene, not a new random scene).
         locations = range(1, n_symbols) if 'corner' in challenge else range(0, n_symbols)
-        objects2count = random.sample(locations, numerosity)
+        objects2count = list(forced_objects2count) if forced_objects2count is not None else random.sample(locations, numerosity)
         object_coords = [self.possible_centroids[i] for i in objects2count]
         distractors = []
         if 'distract' in challenge:
@@ -281,7 +302,9 @@ class DatasetGenerator:
             # n_distract = random.choice([0, 1, 2])
             # select where to place distractor(s)
             empty_locs = [i for i in range(n_symbols) if i not in objects2count]
-            if n_distract > 0:
+            if forced_distractors is not None:
+                distractors = list(forced_distractors)
+            elif n_distract > 0:
                 if 'corner' in challenge:
                     distractors = [0 for _ in range(n_distract)]
                 else:
@@ -296,10 +319,76 @@ class DatasetGenerator:
         else:
             all_objects = objects2count
 
+        excluded = []
+        if getattr(config, 'coverage', 'full') == 'partial' and len(objects2count) > 0:
+            # Pick a recoverable exclusion set from objects2count (never distractors) via the same
+            # shape assignment get_shape_coords will use later (forced_shape_assign carries it
+            # forward so the two stay in sync, see generate_one_example) -- then drop those slots
+            # from the glimpse-candidate pool. The excluded objects stay in the SCENE (objects2count/
+            # distractors, returned below, are untouched), so get_shape_coords's item_coords/
+            # calculate_proximity(_multifield) still let them leak peripheral evidence into nearby
+            # glimpses -- the mechanism that makes recovery possible in the first place.
+            shape_assign = self._assign_shape_classes(
+                shapes_set, distinctiveness, len(objects2count), task_type,
+                chosen_pair=chosen_pair, forced_shape_assign=forced_shape_assign,
+            )
+            self._coverage_shape_assign = shape_assign
+            shape_map_vec = np.ones((self.grid_size,)) * -1
+            for obj, shp in zip(objects2count, shape_assign):
+                shape_map_vec[obj] = shp
+            for d in distractors:
+                shape_map_vec[d] = 0  # distractor_shape, see get_shape_coords
+            feature_map = np.where(shape_map_vec == -1, self.n_shapes, shape_map_vec).astype(np.int64)
+            Ks = [multifield_coverage.kernel_table(cfg, self.grid_size) for cfg in self.coverage_check_cfgs]
+            occupied_slots = np.array(objects2count + distractors, dtype=np.int64)
+            f_max = getattr(config, 'coverage_f_max', 0.5)
+            tol = getattr(config, 'coverage_tol', 0.2)
+            k_max = min(round(f_max * len(objects2count)), len(objects2count) - 1)
+            rng = np.random.default_rng()
+            excluded = []
+            if k_max > 0:
+                for o in rng.permutation(objects2count):
+                    if len(excluded) >= k_max:
+                        break
+                    candidate = excluded + [int(o)]
+                    if all(
+                        multifield_coverage.recoverable(
+                            [feature_map], [self.n_shapes], occupied_slots, candidate, K, tol
+                        )
+                        for K in Ks
+                    ):
+                        excluded = candidate
+            if excluded:
+                excluded_set = set(excluded)
+                all_objects = [o for o in all_objects if o not in excluded_set]
+        else:
+            self._coverage_shape_assign = None
+
+        # --coverage=partial objects stay in the scene but k=len(excluded) of them are never
+        # fixated -- k feeds into the variable-timestep formula below (k=0 when --coverage=full).
+        # Doesn't apply to 'all_slots', a separate deterministic every-grid-slot-once mode.
+        if policy != 'all_slots' and getattr(config, 'timesteps', 'fixed') == 'variable':
+            k_excluded = len(excluded)
+            n_fixated = max(len(objects2count) - k_excluded, 0)
+            train_vals = getattr(config, 'train_n_total_values_list', None) or getattr(config, 'train_n_total_values', None)
+            denom = max(train_vals) if train_vals else max(numerosity, 1)
+            rho_min = getattr(config, 'timesteps_rho_min', 1.0)
+            rho_max = max(rho_min, n_glimpses / denom)
+            rho = np.random.uniform(rho_min, rho_max)
+            gl_n = int(np.clip(np.ceil(n_fixated * rho), 1, n_glimpses))
+        else:
+            gl_n = n_glimpses
+        self._last_real_glimpses = gl_n
+
         if policy == 'random':
-            glimpse_coords = np.array([(np.random.uniform(0.05, 0.95), np.random.uniform(0.05, 0.95)) for _ in range(n_glimpses)])
-            glimpsed_objects = np.array([-1 for _ in range(n_glimpses)])
-            coords_glimpsed_objects = [self.possible_centroids[0] for _ in range(n_glimpses)]
+            glimpse_coords = np.array([(np.random.uniform(0.05, 0.95), np.random.uniform(0.05, 0.95)) for _ in range(gl_n)])
+            glimpsed_objects = np.array([-1 for _ in range(gl_n)])
+            coords_glimpsed_objects = [self.possible_centroids[0] for _ in range(gl_n)]
+            if gl_n < n_glimpses:
+                pad_n = n_glimpses - gl_n
+                glimpse_coords = np.concatenate([glimpse_coords, np.tile(glimpse_coords[-1], (pad_n, 1))], axis=0)
+                glimpsed_objects = np.concatenate([glimpsed_objects, np.full(pad_n, glimpsed_objects[-1])])
+                coords_glimpsed_objects = coords_glimpsed_objects + [coords_glimpsed_objects[-1]] * pad_n
         else:
             if policy == 'all_slots':
                 assert self.n_glimpses == len(self.possible_centroids)
@@ -314,25 +403,25 @@ class DatasetGenerator:
                 # samples extra visits with replacement rather than tiling full repeats.
                 first_pass = all_objects.copy()
                 random.shuffle(first_pass)
-                n_remaining = n_glimpses - len(first_pass)
+                n_remaining = gl_n - len(first_pass)
                 if n_remaining > 0:
                     glimpse_candidates = first_pass + random.choices(all_objects, k=n_remaining)
                 else:
                     glimpse_candidates = first_pass
 
-                glimpsed_objects = glimpse_candidates[:n_glimpses]
+                glimpsed_objects = glimpse_candidates[:gl_n]
                 random.shuffle(glimpsed_objects)
                 coords_glimpsed_objects = [self.possible_centroids[object] for object in glimpsed_objects]
             else:
                 # Each glimpse is associated with an object idx
                 # All objects must be glimpsed, but the glimpse order should be random
                 glimpse_candidates = all_objects.copy()
-                while len(glimpse_candidates) < n_glimpses:
+                while len(glimpse_candidates) < gl_n:
                     to_append = glimpse_candidates.copy()
                     random.shuffle(to_append)
                     glimpse_candidates += to_append
 
-                glimpsed_objects = glimpse_candidates[:n_glimpses]
+                glimpsed_objects = glimpse_candidates[:gl_n]
                 random.shuffle(glimpsed_objects)
                 coords_glimpsed_objects = [self.possible_centroids[object] for object in glimpsed_objects]
 
@@ -379,6 +468,16 @@ class DatasetGenerator:
             glimpse_coords = np.array(glimpse_coords, dtype=np.float32)
             glimpsed_objects = np.array(glimpsed_objects)
             coords_glimpsed_objects = np.array(coords_glimpsed_objects)
+            if len(glimpse_coords) < n_glimpses:
+                # --timesteps=variable ran out of its budget before filling the full fixed-length
+                # sequence -- pad by repeating the last (real) glimpse. A constant repeated glimpse
+                # adds no new evidence, so reading the map at the full sequence length afterwards is
+                # equivalent to reading it at the real length T -- no changes needed downstream
+                # (loaders.py/trainers.py) to know T.
+                pad_n = n_glimpses - len(glimpse_coords)
+                glimpse_coords = np.concatenate([glimpse_coords, np.tile(glimpse_coords[-1], (pad_n, 1))], axis=0)
+                glimpsed_objects = np.concatenate([glimpsed_objects, np.full(pad_n, glimpsed_objects[-1], dtype=glimpsed_objects.dtype)])
+                coords_glimpsed_objects = np.concatenate([coords_glimpsed_objects, np.tile(coords_glimpsed_objects[-1], (pad_n, 1))], axis=0)
         return glimpse_coords, glimpsed_objects, coords_glimpsed_objects, objects2count, distractors
     
     def calculate_proximity(self, glimpse_coords, item_coords, item_slots, shape_map):
@@ -514,52 +613,12 @@ class DatasetGenerator:
             "total_count": int(total_count),
         }
     
-    def get_shape_coords(self, glimpse_coords, shapes_set, distinctiveness,
-                         objects2count, distractors, task_type, chosen_pair=None,
-                         forced_shape_assign=None):
-        """Generate glimpse shape feature vectors.
-
-        Each object is randomly assigned one shape. The shape feature
-        vector indicates the proximity of each glimpse to objects of each shape.
-        If there are no objects of shape m within a radius of max_dist from the
-        glimpse, the mth element of the shape vector will be 0. If the glimpse
-        coordinates are equal to the coordinates of an object of shape m, the mth
-        element of the shape feature vector will be 1.
-
-        Args:
-            glimpse_coords (array): xy coordinates of the glimpses
-            objects (array): Symbolic representation (0-8) of the object locations
-            noiseless_coords (array of tuples): xy coordinates of the above
-            max_dist (float): maximum distance to use when bounding proximity measure
-            shapes_set (list): The set of shape indexes from which shapes should be sampled
-            n_shapes (int): how many shapes exist in this world (including other
-                            datasets). Must be greater than the maximum entry in
-                            shapes_set.
-            same (bool): whether all shapes within one image should be identical
-            objects2count (list): location indices of objects to count
-            distractors (list): location indices of distractor objects
-
-        Returns:
-            array: nxn_shapes array where n is number of glimpses.
-            dict: maps numbered locations to shape identities
-            list: histogram representation of how many of each shape are in the image
-
-        """
-        #
-        
-        distractor_shape = 0
-        assert distractor_shape not in shapes_set
-
-        # these two need to be in the same order. unique just sorts them which works but is not necessary
-        # item_slots = np.unique(glimpsed_objects) # 
-        # unique_objects = np.array(objects2count + distractors)
-        # item_coords = np.unique(noiseless_coords, axis=0)
-        
-        item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in objects2count or i in distractors)])
-        item_coords = np.array([self.possible_centroids[i] for i in item_slots])
-        num = len(objects2count)
-
-        # pair-split enforcement
+    def _assign_shape_classes(self, shapes_set, distinctiveness, num, task_type,
+                               chosen_pair=None, forced_shape_assign=None):
+        """Decide the per-object shape-class assignment (length `num`, matching objects2count's
+        order). Extracted from get_shape_coords -- has no dependency on glimpse_coords, so it can
+        run before the glimpse sequence is built (needed by --coverage=partial's recoverability
+        check, which must know shape identities before deciding which objects are excludable)."""
         if forced_shape_assign is not None:
             shape_assign = np.asarray(forced_shape_assign, dtype=int)
             if len(shape_assign) != num:
@@ -610,11 +669,61 @@ class DatasetGenerator:
                         shape_subset = shapes_copy[:2] # 2/4 shapes
                         shape_assign = np.tile(shape_subset, int(np.ceil(num/len(shape_subset))))[:num]
 
-
                 # --- inside get_shape_coords, where you currently handle not_all_equal_class_counts ---
                 if getattr(self.conf, 'fixed_background', False):
                     if hasattr(self.conf, 'fixed_background_shape') and self.conf.fixed_background_shape in shapes_set:
                         shape_assign = assign_min_background(num, shapes_set, self.conf.fixed_background_shape, task_type)
+        return shape_assign
+
+    def get_shape_coords(self, glimpse_coords, shapes_set, distinctiveness,
+                         objects2count, distractors, task_type, chosen_pair=None,
+                         forced_shape_assign=None):
+        """Generate glimpse shape feature vectors.
+
+        Each object is randomly assigned one shape. The shape feature
+        vector indicates the proximity of each glimpse to objects of each shape.
+        If there are no objects of shape m within a radius of max_dist from the
+        glimpse, the mth element of the shape vector will be 0. If the glimpse
+        coordinates are equal to the coordinates of an object of shape m, the mth
+        element of the shape feature vector will be 1.
+
+        Args:
+            glimpse_coords (array): xy coordinates of the glimpses
+            objects (array): Symbolic representation (0-8) of the object locations
+            noiseless_coords (array of tuples): xy coordinates of the above
+            max_dist (float): maximum distance to use when bounding proximity measure
+            shapes_set (list): The set of shape indexes from which shapes should be sampled
+            n_shapes (int): how many shapes exist in this world (including other
+                            datasets). Must be greater than the maximum entry in
+                            shapes_set.
+            same (bool): whether all shapes within one image should be identical
+            objects2count (list): location indices of objects to count
+            distractors (list): location indices of distractor objects
+
+        Returns:
+            array: nxn_shapes array where n is number of glimpses.
+            dict: maps numbered locations to shape identities
+            list: histogram representation of how many of each shape are in the image
+
+        """
+        #
+        
+        distractor_shape = 0
+        assert distractor_shape not in shapes_set
+
+        # these two need to be in the same order. unique just sorts them which works but is not necessary
+        # item_slots = np.unique(glimpsed_objects) # 
+        # unique_objects = np.array(objects2count + distractors)
+        # item_coords = np.unique(noiseless_coords, axis=0)
+        
+        item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in objects2count or i in distractors)])
+        item_coords = np.array([self.possible_centroids[i] for i in item_slots])
+        num = len(objects2count)
+
+        shape_assign = self._assign_shape_classes(
+            shapes_set, distinctiveness, num, task_type,
+            chosen_pair=chosen_pair, forced_shape_assign=forced_shape_assign,
+        )
 
         dist_map = {dist_loc: distractor_shape for dist_loc in distractors}
         shape_map = {object: shape for (object, shape) in zip(objects2count, shape_assign)}
@@ -634,6 +743,26 @@ class DatasetGenerator:
         # make sure each glimpse has at least some shape info (not if random glimpses)
         # assert np.all(shape_coords.sum(axis=1) > 0)
         return shape_coords, shape_map, shape_hist
+
+    def calculate_proximity_multifield(self, glimpse_coords, item_coords, item_slots, shape_map):
+        """Multi-field analogue of calculate_proximity: (n_glimpses, n_fields * n_shapes) evidence,
+        one 25-field log-polar code per glimpse instead of one flat n_shapes-wide score. Uses
+        multifield_coverage.multifield_weights directly (not multifield_evidence, which internally
+        re-derives object positions from slot index assuming a different slot-to-coordinate
+        convention than ours -- self.grid is linspace(0.1, 0.9, conf.grid), not an 0..1 grid of
+        side*granularity sub-units) -- so dx/dy are computed here, in OUR OWN coordinate space,
+        converted to slot units via our own grid's spacing, and only the pure (dx, dy, cfg) ->
+        weights math is reused."""
+        n_fields_ = multifield_coverage.n_fields(self.multifield_cfg)
+        if len(item_coords) == 0:
+            return np.zeros((len(glimpse_coords), n_fields_ * self.n_shapes), dtype=np.float32)
+        slot_size = self.grid[1] - self.grid[0]
+        d = (np.asarray(item_coords)[None, :, :] - np.asarray(glimpse_coords)[:, None, :]) / slot_size  # (G, O, 2)
+        w = multifield_coverage.multifield_weights(d[..., 0], d[..., 1], self.multifield_cfg)  # (G, O, F)
+        shape_idx = np.array([shape_map[s] for s in item_slots])
+        onehot = np.eye(self.n_shapes)[shape_idx]  # (O, n_shapes)
+        out = np.einsum('gof,ov->gfv', w, onehot)
+        return out.reshape(len(glimpse_coords), n_fields_ * self.n_shapes).astype(np.float32)
 
     def generate_one_example(self, num, n_disract, n_unique, config, chosen_pair=None, scene_spec=None):
         """Synthesize a single toy glimpse sequence and apply symbolic solver."""
@@ -705,13 +834,60 @@ class DatasetGenerator:
         # Otherwise, range set to be inclusive. That way don't need to bother with setting those cli arguments when not relevant
         # while final_pass_count < min_pass_count or final_pass_count > max_pass_count:
         # print(f'Generating example with num: {num}, n_distract: {n_disract}, n_unique: {n_unique}, shapes_set: {shapes_set}, distinctiveness: {distinctiveness}, challenge: {challenge}, policy: {policy}')
-        xy_coords, objects, noiseless_coords, to_count, distractors = self.get_xy_coords(num, n_disract, noise_level, challenge, policy, config=config)
-        # print(f'num: {num}, objects: {objects}, to_count: {to_count}, distractors: {distractors}')
         forced_shape_assign = None if scene_spec is None else scene_spec['shape_assign']
+        xy_coords, objects, noiseless_coords, to_count, distractors = self.get_xy_coords(
+            num, n_disract, noise_level, challenge, policy, config=config,
+            shapes_set=shapes_set, distinctiveness=distinctiveness, task_type=task_type,
+            chosen_pair=chosen_pair, forced_shape_assign=forced_shape_assign,
+        )
+        # print(f'num: {num}, objects: {objects}, to_count: {to_count}, distractors: {distractors}')
+        if getattr(config, 'coverage', 'full') == 'partial' and self._coverage_shape_assign is not None:
+            # Reuse the exact shape assignment get_xy_coords already decided the exclusion set
+            # from, so the scene's shapes don't get silently re-randomized here.
+            forced_shape_assign = self._coverage_shape_assign
         shape_coords, shape_map, shape_hist = self.get_shape_coords(
             xy_coords, shapes_set, distinctiveness, to_count, distractors,
             task_type, chosen_pair, forced_shape_assign=forced_shape_assign
         )
+        if getattr(config, 'symbolic_target_format', 'flat') == 'multifield':
+            item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in to_count or i in distractors)])
+            item_coords = np.array([self.possible_centroids[i] for i in item_slots])
+            shape_coords_multifield = self.calculate_proximity_multifield(xy_coords, item_coords, item_slots, shape_map)
+        else:
+            item_slots = item_coords = None
+            shape_coords_multifield = None
+
+        # --coverage_resamples > 1: redraw the glimpse sequence (exclusion set, order, and
+        # --timesteps=variable length) independently n_resamples-1 more times, pinning the SAME
+        # scene layout (to_count/distractors) and shape assignment so only "which glimpses were
+        # taken" differs -- stored as a new leading 'resample' dim (see pandas_to_xr), picked
+        # randomly per access at train time (loaders.py) to approximate re-drawing every epoch.
+        n_resamples = getattr(config, 'coverage_resamples', 1) if getattr(config, 'coverage', 'full') == 'partial' else 1
+        if n_resamples > 1:
+            if item_slots is None:
+                item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in to_count or i in distractors)])
+                item_coords = np.array([self.possible_centroids[i] for i in item_slots])
+            xy_resamples = [xy_coords]
+            shape_resamples = [shape_coords]
+            mf_resamples = [shape_coords_multifield] if shape_coords_multifield is not None else None
+            for _ in range(n_resamples - 1):
+                xy_i, _, _, _, _ = self.get_xy_coords(
+                    num, n_disract, noise_level, challenge, policy, config=config,
+                    shapes_set=shapes_set, distinctiveness=distinctiveness, task_type=task_type,
+                    chosen_pair=chosen_pair, forced_shape_assign=self._coverage_shape_assign,
+                    forced_objects2count=to_count, forced_distractors=distractors,
+                )
+                xy_resamples.append(xy_i)
+                shape_resamples.append(self.calculate_proximity(xy_i, item_coords, item_slots, shape_map))
+                if mf_resamples is not None:
+                    mf_resamples.append(self.calculate_proximity_multifield(xy_i, item_coords, item_slots, shape_map))
+            xy_coords_resamples = np.stack(xy_resamples)
+            symbolic_shape_resamples = np.stack(shape_resamples)
+            symbolic_shape_multifield_resamples = np.stack(mf_resamples) if mf_resamples is not None else None
+        else:
+            xy_coords_resamples = None
+            symbolic_shape_resamples = None
+            symbolic_shape_multifield_resamples = None
 
         # print("To count", to_count)
         # Generate one-hot encoding of shape identity for each glimpse
@@ -849,6 +1025,13 @@ class DatasetGenerator:
                         'target_coords_1x1': target_coords_1x1,
                         'distract_coords_1x1': distract_coords_1x1
                         }
+        if shape_coords_multifield is not None:
+            example_dict['symbolic_shape_multifield'] = shape_coords_multifield
+        if xy_coords_resamples is not None:
+            example_dict['xy_coords_resamples'] = xy_coords_resamples
+            example_dict['symbolic_shape_resamples'] = symbolic_shape_resamples
+            if symbolic_shape_multifield_resamples is not None:
+                example_dict['symbolic_shape_multifield_resamples'] = symbolic_shape_multifield_resamples
         if scene_spec is not None:
             example_dict.update({
                 'k_unique': int(scene_spec['k_unique']),
@@ -1132,7 +1315,51 @@ class DatasetGenerator:
         )
         if 'k_unique' in df.columns:
             ds['k_unique'] = (["image"], np.stack(df['k_unique'].to_numpy()))
+        if 'symbolic_shape_multifield' in df.columns:
+            # New 'field' dim (not a reuse of 'character') -- multi-field evidence is
+            # (n_fields, n_shapes) per glimpse, flattened to n_fields*n_shapes by
+            # calculate_proximity_multifield, reshaped back here for clarity downstream.
+            n_fields_ = multifield_coverage.n_fields(self.multifield_cfg)
+            mf = np.stack(df['symbolic_shape_multifield'].to_numpy())  # (image, glimpse, n_fields*25)
+            mf = mf.reshape(mf.shape[0], mf.shape[1], n_fields_, 25)
+            ds['symbolic_shape_multifield'] = (["image", "glimpse", "field", "character"], mf)
+            ds = ds.assign_coords(field=range(n_fields_))
+        if 'xy_coords_resamples' in df.columns:
+            # --coverage_resamples > 1: a 'resample' dim of independently-drawn glimpse sequences
+            # of the SAME scene (see generate_one_example) -- loaders.py picks one at random per
+            # access. glimpse_coords_scaled_resamples applies the exact same 1x1->pixel->[0,1]
+            # scaling add_logpolar_glimpses_xr applies per-image below (self.border/pixel_height/
+            # pixel_width only -- scene-independent -- so it's safe to apply directly here instead
+            # of repeating the (expensive, image-rendering) per-image loop for every resample).
+            xyr = np.stack(df['xy_coords_resamples'].to_numpy())  # (image, resample, glimpse, 2)
+            n_res = xyr.shape[1]
+            ds['xy_coords_resamples'] = (["image", "resample", "glimpse", "coordinate"], xyr)
+            ds['glimpse_coords_scaled_resamples'] = (
+                ["image", "resample", "glimpse", "coordinate"], self._scale_glimpse_coords(xyr)
+            )
+            ds = ds.assign_coords(resample=range(n_res))
+            shr = np.stack(df['symbolic_shape_resamples'].to_numpy())  # (image, resample, glimpse, character)
+            ds['symbolic_shape_resamples'] = (["image", "resample", "glimpse", "character"], shr)
+            if 'symbolic_shape_multifield_resamples' in df.columns:
+                n_fields_ = multifield_coverage.n_fields(self.multifield_cfg)
+                mfr = np.stack(df['symbolic_shape_multifield_resamples'].to_numpy())  # (image, resample, glimpse, n_fields*25)
+                mfr = mfr.reshape(mfr.shape[0], mfr.shape[1], mfr.shape[2], n_fields_, 25)
+                ds['symbolic_shape_multifield_resamples'] = (
+                    ["image", "resample", "glimpse", "field", "character"], mfr
+                )
         return ds
+
+    def _scale_glimpse_coords(self, coords_1x1):
+        """1x1 -> pixel -> [0,1]-scaled glimpse coordinates, the same transform
+        add_logpolar_glimpses_xr applies per image (glimpse_coords_image/glimpse_coords_scaled),
+        minus the --transform random-rotation branch (unused in this project's own pipelines).
+        Scene-independent (only self.border/pixel_height/pixel_width), so safe to vectorize over
+        any leading batch shape, e.g. (image, resample, glimpse, 2)."""
+        half_glim = self.border // 2
+        image_size_nobord = np.array([self.pixel_height, self.pixel_width])
+        imsize_wbord = image_size_nobord + self.border
+        coords_image = np.round(coords_1x1 * image_size_nobord[::-1] + half_glim)
+        return coords_image / imsize_wbord[::-1]
 
     def get_solarized_noise(self, image, fg_lum, bg_lum):
         """Sample bg and fg luminances from distributions.
@@ -1428,6 +1655,48 @@ def main():
              'glimpses i.i.d. with replacement from all objects, matching the small model\'s '
              'sample_loc_sequence_cover_all_occupied. Default (off) keeps the legacy behavior '
              'of tiling full shuffled repeats of all objects and truncating to n_glimpses.')
+    parser.add_argument('--symbolic_target_format', type=str, default='flat', choices=['flat', 'multifield'],
+        help="'flat' (default): one evidence score per shape class per glimpse (calculate_proximity, "
+             "unchanged). 'multifield': a 25-field (fovea + 3 rings x 8 sectors) log-polar evidence "
+             "code per glimpse, each field getting its own per-shape-class score (multifield_coverage."
+             "multifield_evidence) -- saved as a new 'symbolic_shape_multifield' dataset field "
+             "alongside the existing flat 'symbolic_shape', so generating with this flag does not "
+             "remove the flat target.")
+    parser.add_argument('--coverage', type=str, default='full', choices=['full', 'partial'],
+        help="'full' (default): every object in a scene gets at least one glimpse (current/legacy "
+             "behavior, unchanged). 'partial': up to --coverage_f_max fraction of a scene's objects "
+             "are deliberately never fixated -- but only an exclusion set the MILP-based ideal "
+             "observer (multifield_coverage.maximal_recoverable_sets) confirms is still recoverable "
+             "from the peripheral evidence of the other objects' glimpses. The recoverability check "
+             "always uses its own multifield kernel geometry internally, independent of "
+             "--symbolic_target_format -- 'partial' can be combined with either 'flat' or "
+             "'multifield' evidence.")
+    parser.add_argument('--coverage_f_max', type=float, default=0.5,
+        help="Only used when --coverage=partial. Upper bound on the fraction of a scene's objects "
+             "that may be excluded (k_max = min(round(f_max * numerosity), numerosity - 1)); the "
+             "actual exclusion set is grown greedily up to this cap, so most scenes exclude fewer.")
+    parser.add_argument('--coverage_tol', type=float, default=0.2,
+        help="Only used when --coverage=partial. Recoverability tolerance (raw multifield evidence "
+             "units, 0-1 per field) the ideal observer allows before two maps are distinguishable.")
+    parser.add_argument('--coverage_resamples', type=int, default=1,
+        help="Only used when --coverage=partial. Number of independent glimpse-sequence/"
+             "exclusion-set draws to precompute per scene (same scene layout and shape assignment "
+             "-- only which objects get excluded and the glimpse order/variable-T length differ). "
+             "1 (default): one fixed sequence baked into the dataset forever. >1: stored as a new "
+             "'resample' dimension; loaders.py then randomly picks a resample index per example on "
+             "every access (training and test) -- a finite precomputed pool redrawn per access, "
+             "approximating redrawing the exclusion set and glimpse order every epoch.")
+    parser.add_argument('--timesteps', type=str, default='fixed', choices=['fixed', 'variable'],
+        help="'fixed' (default, legacy): every scene gets the full --n_glimpses sequence. "
+             "'variable': per scene, draw rho ~ U(--timesteps_rho_min, n_glimpses / max(train "
+             "N)) and build only T = clip(ceil((numerosity - k_excluded) * rho), 1, n_glimpses) "
+             "real glimpses (k_excluded = objects dropped by --coverage=partial, 0 under "
+             "--coverage=full), padding the remaining n_glimpses - T steps by repeating the last "
+             "real glimpse. Repeated padding adds no new evidence, so reading the map at the full "
+             "sequence length is equivalent to reading it at T; no loader/trainer changes are "
+             "needed to account for the shorter real length.")
+    parser.add_argument('--timesteps_rho_min', type=float, default=1.0,
+        help="Only used when --timesteps=variable. Lower bound of the per-scene rho draw.")
     # parser.add_argument('--distract', action='store_true', default=False)
     # parser.add_argument('--distract_corner', action='store_true', default=False)
     # parser.add_argument('--random', action='store_true', default=False)
@@ -1514,6 +1783,14 @@ def main():
     trunc = 'trunc' if conf.truncate else ''
     logscale = '_logscale' if conf.logscale else ''
     revisit = '_revisitwr' if getattr(conf, 'revisit_with_replacement', False) else ''
+    multifield = '_multifield' if getattr(conf, 'symbolic_target_format', 'flat') == 'multifield' else ''
+    coverage = f'_covpartial{conf.coverage_f_max}' if getattr(conf, 'coverage', 'full') == 'partial' else ''
+    variable_t = '_varT' if getattr(conf, 'timesteps', 'fixed') == 'variable' else ''
+    coverage_resamples = (
+        f'_covresamp{conf.coverage_resamples}'
+        if getattr(conf, 'coverage', 'full') == 'partial' and getattr(conf, 'coverage_resamples', 1) > 1
+        else ''
+    )
     conf.task_restrictions = get_task_restrictions(conf.task_type)
     default_n_total_values = (
         [int(v) for v in conf.n_total_values]
@@ -1667,12 +1944,16 @@ def main():
             trunc=trunc,
             logscale=logscale,
             revisit=revisit,
+            multifield=multifield,
+            coverage=coverage,
+            variable_t=variable_t,
+            coverage_resamples=coverage_resamples,
             dirname=dirname,
         )
     else:
         split_suffix = f'_pair-{conf.pair_group}' if getattr(conf, "pair_split", False) else ''
         num_label = f'num{conf.min_num}-{conf.max_num}'
-        fname_gw = f'{dirname}/{num_label}_nl-{conf.noise_level}{trunc}{logscale}{revisit}_{shapes}{distinctiveness}{challenge}{split_suffix}_grid{conf.grid}_policy-{policy}_lum{conf.luminances}_{transform}{n_glimpses}{conf.size}'
+        fname_gw = f'{dirname}/{num_label}_nl-{conf.noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}_{shapes}{distinctiveness}{challenge}{split_suffix}_grid{conf.grid}_policy-{policy}_lum{conf.luminances}_{transform}{n_glimpses}{conf.size}'
     if not os.path.isdir(fname_gw):
             os.makedirs(fname_gw)
             

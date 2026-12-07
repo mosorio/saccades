@@ -39,12 +39,13 @@ def resolve_active_n_total_values(train_n_total_values, test_n_total_values, dat
 def build_curriculum_filename(*, curriculum, dataset_split, test_condition, active_n_total_values,
                                noise_level, shapes, distinctiveness, challenge, grid, policy,
                                luminances, transform, n_glimpses, size, trunc='', logscale='',
-                               revisit='', dirname=CURRICULUM_DIRNAME):
+                               revisit='', multifield='', coverage='', variable_t='', coverage_resamples='',
+                               dirname=CURRICULUM_DIRNAME):
     """Reproduce dataset_generator.py's curriculum-mode filename, exactly."""
     cond_suffix = f'-{test_condition}' if test_condition else ''
     split_suffix = f'_curr-{curriculum}_split-{dataset_split}{cond_suffix}'
     num_label = f'nvals-{"-".join(str(v) for v in active_n_total_values)}'
     return (
-        f'{dirname}/{num_label}_nl-{noise_level}{trunc}{logscale}{revisit}_{shapes}{distinctiveness}'
+        f'{dirname}/{num_label}_nl-{noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}_{shapes}{distinctiveness}'
         f'{challenge}{split_suffix}_grid{grid}_policy-{policy}_lum{luminances}_{transform}{n_glimpses}{size}'
     )

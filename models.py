@@ -8,6 +8,7 @@ from prettytable import PrettyTable
 from modules import RNN, GRU, LSTM, ConvNet, MultRNN, MultiplicativeLayer, SparseLinear
 import ventral_models as vmod
 from skimage.transform import warp_polar, rotate
+import multifield_coverage
 
 
 def choose_model(config, model_dir):
@@ -46,6 +47,7 @@ def choose_model(config, model_dir):
                 'map_classes': getattr(config, 'map_shape_count', None),
                 'head': config.head, 'min_num': config.min_num, 'max_num': config.max_num,
                 'count_mode': config.count_mode,
+                'map_head_type': getattr(config, 'map_head_type', 'joint'),
                 'what_divisive_norm': getattr(config, 'what_divisive_norm', 'none'),
                 'what_divisive_sigma': getattr(config, 'what_divisive_sigma', 1.0),
                 'what_divisive_eps': getattr(config, 'what_divisive_eps', 1e-6),
@@ -81,6 +83,9 @@ def choose_model(config, model_dir):
             sh_sz = 2
         else:
             sh_sz = n_shapes#20#25
+        if getattr(config, 'symbolic_target_format', 'flat') == 'multifield':
+            n_fields = multifield_coverage.n_fields(multifield_coverage.glimpse_config({'type': 'multifield'}))
+            sh_sz = n_fields * sh_sz
     elif 'pixel' in shape_format:
         sh_sz = 2 if '+' in shape_format else 1
     else:
@@ -323,6 +328,33 @@ class MapHead(nn.Module):
         return self.map_gen(h).view(B, self.n_classes, self.n_slots)
 
 
+class PresenceMapHead(nn.Module):
+    """Presence-gated map-prediction head: hidden state -> per-slot presence logit (channel 0)
+    plus per-slot, per-shape value logits (channels 1..n_classes-1) -- predicted by two separate
+    linear projections, trained with separate losses (BCE for presence, CE for value masked to
+    present slots) in trainers.py's _presence_map_loss_and_f1, rather than MapHead's single joint
+    (n_classes)-way softmax per slot.
+
+    Output shape matches MapHead's [B, n_classes, n_slots] exactly, so the surrounding model code
+    (forward()'s map_/penult construction, trainers.py's call-site unpacking) doesn't need to
+    change -- only the loss function's interpretation of channel 0 differs (a standalone presence
+    logit here, instead of one option among n_classes in a joint softmax).
+    """
+    def __init__(self, hidden_dim, n_classes, n_slots):
+        super().__init__()
+        self.n_classes = n_classes  # n_classes = n_real_shapes + 1 (channel 0 reserved for presence)
+        self.n_slots = n_slots
+        n_real = n_classes - 1
+        self.presence_gen = nn.Linear(hidden_dim, n_slots)
+        self.value_gen = nn.Linear(hidden_dim, n_real * n_slots)
+
+    def forward(self, h):
+        B = h.size(0)
+        presence = self.presence_gen(h).view(B, 1, self.n_slots)
+        value = self.value_gen(h).view(B, self.n_classes - 1, self.n_slots)
+        return torch.cat((presence, value), dim=1)
+
+
 def _build_mlp(in_size, hidden_sizes):
     """Stacked Linear+ReLU, kaiming-relu-tuned init + zero bias per layer."""
     layers = []
@@ -525,6 +557,9 @@ class RNNClassifier2stream(nn.Module):
         self.count_mode = kwargs['count_mode'] if 'count_mode' in kwargs.keys() else 'total'
 
         self.head = kwargs['head'] if 'head' in kwargs.keys() else None         # 'relational' | 'counting' | 'map'
+        self.map_head_type = kwargs.get('map_head_type', 'joint')  # 'joint' | 'presence' -- only used when head=='map'
+        if self.map_head_type not in ('joint', 'presence'):
+            raise ValueError(f"map_head_type must be 'joint' or 'presence', got {self.map_head_type!r}")
         self.rnn_type = kwargs.get('rnn_type', 'vanilla')
         if self.rnn_type not in ('vanilla', 'gru', 'lstm'):
             raise ValueError(f"rnn_type must be one of 'vanilla', 'gru', 'lstm', got {self.rnn_type!r}")
@@ -632,7 +667,10 @@ class RNNClassifier2stream(nn.Module):
                 mode=self.count_mode
             )
         elif self.head == 'map':
-            self.map_head = MapHead(hidden_dim=hidden_size, n_classes=self.n_shapes, n_slots=self.map_size)
+            if self.map_head_type == 'presence':
+                self.map_head = PresenceMapHead(hidden_dim=hidden_size, n_classes=self.n_shapes, n_slots=self.map_size)
+            else:
+                self.map_head = MapHead(hidden_dim=hidden_size, n_classes=self.n_shapes, n_slots=self.map_size)
 
         # elif self.head == 'counting':
         #     # logits over counts 0..K for each of n_shapes → total units n_shapes*(K+1)
