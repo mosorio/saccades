@@ -144,6 +144,16 @@ def compute_abs_class_weights(freq_abs, freq_presence, n_classes, abs_weight_fn,
     return weights / weights.mean()
 
 
+def compute_presence_pos_weight(freq_abs, freq_presence, abs_weight_fn):
+    """BCE pos_weight for a presence-vs-absence decision: 1 / w_abs, where w_abs is the same
+    (freq_abs, freq_presence) -> weight compute_abs_class_weights uses for the joint head's
+    absence class -- keeps the presence head's class-imbalance correction equivalent to the
+    joint head's (both derived from the same frequencies and abs_weight_fn)."""
+    f = _resolve_abs_weight_fn(abs_weight_fn)
+    w_abs = float(f(freq_abs, freq_presence))
+    return 1.0 / w_abs
+
+
 class Trainer():
     def __init__(self, model, loaders, config):
         self.model = model
@@ -159,8 +169,13 @@ class Trainer():
         self.class_weights_type = getattr(config, 'class_weights_type', 'uniform')
         self.abs_weight_fn = getattr(config, 'abs_weight_fn', 'sqrt_inv')
         self.dataset_ce_weights = None
+        self.presence_pos_weight = 1.0
         if self.class_weights_type == 'dataset_based':
             self.dataset_ce_weights = self._compute_dataset_based_ce_weights()
+            self.presence_pos_weight = compute_presence_pos_weight(
+                self.freq_abs, self.freq_presence, self.abs_weight_fn
+            )
+            print(f"[class_weights_type=dataset_based] presence_pos_weight={self.presence_pos_weight:.4f}")
         # self.map_neg_w = getattr(config, 'map_neg_w', 0.1)
         # self.map_focal_gamma = getattr(config, 'map_focal_gamma', 2.0)
         self.map_mode = getattr(config, 'map_mode', 'bce') 
@@ -280,6 +295,8 @@ class Trainer():
             n_abs += int((class_idx == 0).sum().item())
         freq_abs = n_abs / n_total
         freq_presence = 1.0 - freq_abs
+        self.freq_abs = freq_abs
+        self.freq_presence = freq_presence
         weights = compute_abs_class_weights(
             freq_abs, freq_presence, self.n_shapes, self.abs_weight_fn, absence_class=0
         )
@@ -594,12 +611,14 @@ class Trainer():
                      produces for _map_loss_bce_ce_and_f1 (channel 0 = 1 if the slot is absent).
 
         Presence is trained with its own BCE (against the existing absence target, sign-flipped to a
-        presence target); value is trained with CE over the real shape classes, masked to slots the
-        target says are actually present (a wrong shape guess on a correctly-absent slot isn't
-        penalized). Metrics are computed by reassembling a MapHead-equivalent logits tensor (channel 0
-        negated back to absence polarity) and reusing the exact same sigmoid-threshold metric formulas
-        as _map_loss_bce_ce_and_f1, so StrictAcc/PresenceAcc/etc. stay directly comparable across head
-        types.
+        presence target, weighted by self.presence_pos_weight to counter absence dominating most
+        slots -- same correction the joint head gets from class_weights_type=dataset_based, derived
+        from the same frequencies); value is trained with CE over the real shape classes, masked to
+        slots the target says are actually present (a wrong shape guess on a correctly-absent slot
+        isn't penalized). Metrics are computed by reassembling a MapHead-equivalent logits tensor
+        (channel 0 negated back to absence polarity) and reusing the exact same sigmoid-threshold
+        metric formulas as _map_loss_bce_ce_and_f1, so StrictAcc/PresenceAcc/etc. stay directly
+        comparable across head types.
         """
         B, C, M = map_logits.shape
 
@@ -608,7 +627,10 @@ class Trainer():
         absence_target = map_targets[:, 0, :].float()               # [B, M], 1 = absent
         presence_target = 1.0 - absence_target                      # [B, M], 1 = present
 
-        presence_bce = F.binary_cross_entropy_with_logits(presence_logit, presence_target)
+        presence_pos_weight = torch.as_tensor(self.presence_pos_weight, device=presence_logit.device)
+        presence_bce = F.binary_cross_entropy_with_logits(
+            presence_logit, presence_target, pos_weight=presence_pos_weight
+        )
 
         value_target_idx = map_targets[:, 1:, :].argmax(dim=1)      # [B, M], shape class per slot
         value_ce_per_elem = F.cross_entropy(
