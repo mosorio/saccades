@@ -74,6 +74,7 @@ timesteps="${31:-fixed}"     # MUST match make_curriculum_datasets.sh's value --
 coverage_resamples="${32:-1}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of the
                                 # dataset filename (_covresampN) and also consumed at train time:
                                 # >1 picks a random precomputed resample per access (loaders.py).
+grad_clip_norm="${33:-2.0}"  # gradient-clipping max norm. config.py itself defaults to 2.0.
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -106,6 +107,7 @@ echo "coverage=$coverage"
 echo "coverage_f_max=$coverage_f_max"
 echo "timesteps=$timesteps"
 echo "coverage_resamples=$coverage_resamples"
+echo "grad_clip_norm=$grad_clip_norm"
 
 layernorm_flag=""
 if [ "$use_layernorm" = "1" ]; then
@@ -166,4 +168,4 @@ python3 main.py \
   --train_n_total_values 3 4 5 6 7 8 9 \
   --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
   --min_num=3 --max_num=9 --map_head_type="$map_head_type" \
-  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
+  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
