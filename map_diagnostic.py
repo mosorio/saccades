@@ -627,3 +627,70 @@ def compute_map_metrics(
         metrics.update(set_metrics)
 
     return metrics
+
+
+def compute_map_metrics_from_pred_map(
+    pred_shape_map: np.ndarray,
+    target_map: np.ndarray,
+    absence_class=0,
+    topk_values=(2,),
+    presence_threshold=0.5,
+    include_shape_set_metrics=True,
+) -> dict:
+    """
+    Same metrics as compute_map_metrics, but takes an already-decided one-hot (B,C,M)
+    prediction instead of raw logits + a linkfunction. Needed whenever the per-slot
+    decision isn't a single argmax over one shared logit scale -- e.g. a presence head,
+    where "is this slot occupied" (its own calibrated scale) and "which shape occupies
+    it" (only meaningful relative to other shape logits) are decided in two separate
+    steps and then assembled into a one-hot map; argmax-ing the raw logits of both
+    together (what compute_map_metrics does) compares numbers that were never trained
+    to be on the same scale and produces meaningless predictions.
+    """
+    pred_shape_map = np.asarray(pred_shape_map)
+    target_map = np.asarray(target_map)
+
+    shape_map_accuracies = compute_shape_map_accuracies(pred_shape_map, target_map, absence_class=absence_class)
+
+    pred_shapes, _, _ = get_shape_prediction_from_map(pred_shape_map)
+    true_shapes, _, _ = get_shape_prediction_from_map(target_map)
+
+    shape_sets_pred = shapes_present_from_pred_shapes(pred_shapes, absence_class=absence_class)
+    shape_sets_true = shapes_present_from_pred_shapes(true_shapes, absence_class=absence_class)
+
+    shape_jaccard_indices = compute_shape_matches(shape_sets_pred, shape_sets_true)
+    mean_shape_presence_jaccard = np.nanmean(shape_jaccard_indices)
+
+    overall_accuracy = float(shape_map_accuracies["overall_accuracy"])
+    presence_accuracy = float(shape_map_accuracies["presence_accuracy"])
+    absence_accuracy = float(shape_map_accuracies["absence_accuracy"])
+    per_shape_accuracies = shape_map_accuracies["per_shape_accuracies"]
+    per_location_accuracies = shape_map_accuracies["per_location_accuracies"]
+    strict_accuracy = float(shape_map_accuracies["strict_accuracy"])
+
+    metrics = {
+        "overall_accuracy": overall_accuracy,
+        "presence_accuracy": presence_accuracy,
+        "absence_accuracy": absence_accuracy,
+        "per_shape_accuracies": per_shape_accuracies,
+        "per_location_accuracies": per_location_accuracies,
+        "strict_accuracy": strict_accuracy,
+        "mean_per_shape_accuracy": float(np.nanmean(per_shape_accuracies)),
+        "mean_per_location_accuracy": float(np.nanmean(per_location_accuracies)),
+        "shape_presence_jaccard": mean_shape_presence_jaccard,
+    }
+
+    if include_shape_set_metrics:
+        # pred_shape_map is already a decided one-hot (0/1): identity linkfunction +
+        # 0.5 threshold just reads off that decision, no re-deciding from raw logits.
+        set_metrics = compute_shape_set_metrics_from_logits(
+            pred_shape_map.astype(np.float64),
+            target_map,
+            linkfunction=lambda x: x,
+            absence_class=absence_class,
+            topk_values=topk_values,
+            presence_threshold=presence_threshold,
+        )
+        metrics.update(set_metrics)
+
+    return metrics

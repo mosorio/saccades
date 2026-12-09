@@ -17,7 +17,7 @@ from torch.optim import SGD, Adam, AdamW
 from torch.optim.lr_scheduler import StepLR, ReduceLROnPlateau, LambdaLR
 
 from utils import Timer
-from map_diagnostic import compute_map_metrics
+from map_diagnostic import compute_map_metrics, compute_map_metrics_from_pred_map
 
 
 criterion = nn.CrossEntropyLoss()
@@ -615,10 +615,16 @@ class Trainer():
         slots -- same correction the joint head gets from class_weights_type=dataset_based, derived
         from the same frequencies); value is trained with CE over the real shape classes, masked to
         slots the target says are actually present (a wrong shape guess on a correctly-absent slot
-        isn't penalized). Metrics are computed by reassembling a MapHead-equivalent logits tensor
-        (channel 0 negated back to absence polarity) and reusing the exact same sigmoid-threshold
-        metric formulas as _map_loss_bce_ce_and_f1, so StrictAcc/PresenceAcc/etc. stay directly
-        comparable across head types.
+        isn't penalized).
+
+        Predictions for metrics: presence is thresholded at p>0.5 (presence_logit>0), but the shape
+        channels are decided by argmax over value_logits, NOT independently sigmoid-thresholded --
+        value_logits are CE-trained (a mutually-exclusive decision over classes, only meaningful
+        relative to each other), so an independent per-channel sigmoid>0.5 rule (valid for the joint
+        head's BCE-trained channels) can easily leave zero or several channels "on" at once even when
+        the argmax prediction is correct, silently making StrictAcc near-impossible regardless of how
+        good the underlying classification is. This mirrors the reference branch's own
+        decision_scores (dorsal/model.py): absent if p<0.5, else the single best value.
         """
         B, C, M = map_logits.shape
 
@@ -642,13 +648,22 @@ class Trainer():
 
         total_loss = self.bce_weight * presence_bce + self.ce_weight * value_ce
 
-        # Reassemble a MapHead-equivalent logits tensor (channel 0 = absence polarity) so the exact
-        # same metric formulas as _map_loss_bce_ce_and_f1 apply unchanged.
+        # Reassemble a MapHead-equivalent logits tensor (channel 0 = absence polarity) so per_elem's
+        # diagnostic (not the training loss) BCE breakdown below stays comparable across head types.
         joint_equivalent_logits = torch.cat((-presence_logit.unsqueeze(1), value_logits), dim=1)
 
         with torch.no_grad():
             probs = torch.sigmoid(joint_equivalent_logits)
-            preds = (probs > 0.5).long()
+            # Predictions: presence by threshold (p>0.5), shape by argmax over value_logits -- NOT an
+            # independent sigmoid>0.5 per shape channel (see docstring: value_logits are CE-trained,
+            # a mutually-exclusive decision, so thresholding each channel alone is miscalibrated).
+            presence_pred = (presence_logit > 0).long()                        # [B, M], 1 = present
+            value_pred_idx = value_logits.argmax(dim=1)                       # [B, M]
+            value_pred_onehot = F.one_hot(value_pred_idx, num_classes=C - 1).permute(0, 2, 1).long()  # [B, C-1, M]
+            preds = torch.cat(
+                ((1 - presence_pred).unsqueeze(1), value_pred_onehot * presence_pred.unsqueeze(1)),
+                dim=1,
+            )                                                                 # [B, C, M], one-hot
 
             tp = (preds * map_targets).sum(dim=(0, 2)).float()
             fp = (preds * (1 - map_targets)).sum(dim=(0, 2)).float()
@@ -698,6 +713,27 @@ class Trainer():
             # (high = absent). Negate so downstream metric code stays unchanged.
             logits[:, 0, :] = -logits[:, 0, :]
         return logits
+
+    def _presence_pred_shape_map(self, map_logits):
+        """One-hot (B,C,M) prediction for a presence head, decided the same two-stage way
+        as _presence_map_loss_and_f1's own preds: presence by threshold (logit>0), value by
+        argmax over value_logits only when present. Needed because presence_logit (BCE-trained)
+        and value_logits (CE-trained, relative to each other only) are never on a comparable
+        scale, so a single argmax across all channels together (what compute_map_metrics does)
+        is not a valid way to decide this head's predictions."""
+        with torch.no_grad():
+            presence_logit = map_logits[:, 0, :]
+            value_logits = map_logits[:, 1:, :]
+            C = map_logits.shape[1]
+
+            presence_pred = (presence_logit > 0).long()
+            value_pred_idx = value_logits.argmax(dim=1)
+            value_pred_onehot = F.one_hot(value_pred_idx, num_classes=C - 1).permute(0, 2, 1).long()
+            pred_shape_map = torch.cat(
+                ((1 - presence_pred).unsqueeze(1), value_pred_onehot * presence_pred.unsqueeze(1)),
+                dim=1,
+            )
+        return pred_shape_map.cpu().numpy()
 
     def train_network(self):
         config = self.config
@@ -1495,16 +1531,25 @@ class Trainer():
                     self._presence_map_loss_and_f1(last_map_logits, all_loc) if self.map_head_type == "presence"
                     else self._map_loss_bce_ce_and_f1(last_map_logits, all_loc))
 
-                logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
-                # presence head: value channels are independent per-slot sigmoid decisions (matching
-                # how _presence_map_loss_and_f1 computes its own preds), not a joint softmax over C.
-                fn = "sigmoid" if (self.map_mode == "bce" or self.map_head_type == "presence") else "softmax"
-                batch_metrics = compute_map_metrics(
-                    logits_for_metrics.cpu().numpy(),
-                    all_loc.detach().cpu().numpy(),
-                    linkfunction=fn,
-                    absence_class=0,  # this pipeline encodes absence as class 0, not the last class (see loaders.py)
-                )
+                if self.map_head_type == "presence":
+                    # presence_logit (BCE-trained) and value_logits (CE-trained) are never on a
+                    # comparable scale, so decide presence/value in the same two stages the loss
+                    # does, rather than a single argmax across all channels (compute_map_metrics).
+                    pred_shape_map = self._presence_pred_shape_map(last_map_logits)
+                    batch_metrics = compute_map_metrics_from_pred_map(
+                        pred_shape_map,
+                        all_loc.detach().cpu().numpy(),
+                        absence_class=0,
+                    )
+                else:
+                    logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
+                    fn = "sigmoid" if self.map_mode == "bce" else "softmax"
+                    batch_metrics = compute_map_metrics(
+                        logits_for_metrics.cpu().numpy(),
+                        all_loc.detach().cpu().numpy(),
+                        linkfunction=fn,
+                        absence_class=0,  # this pipeline encodes absence as class 0, not the last class (see loaders.py)
+                    )
 
                 overall_acc = batch_metrics["overall_accuracy"]
                 presence_acc = batch_metrics["presence_accuracy"]
@@ -1905,16 +1950,25 @@ class Trainer():
                     self._presence_map_loss_and_f1(last_map_logits, locations) if self.map_head_type == "presence"
                     else self._map_loss_bce_ce_and_f1(last_map_logits, locations))
 
-                logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
-                # presence head: value channels are independent per-slot sigmoid decisions (matching
-                # how _presence_map_loss_and_f1 computes its own preds), not a joint softmax over C.
-                fn = "sigmoid" if (self.map_mode == "bce" or self.map_head_type == "presence") else "softmax"
-                batch_metrics = compute_map_metrics(
-                    logits_for_metrics.cpu().numpy(),
-                    locations.detach().cpu().numpy(),
-                    linkfunction=fn,
-                    absence_class=0,  # this pipeline encodes absence as class 0, not the last class (see loaders.py)
-                )
+                if self.map_head_type == "presence":
+                    # presence_logit (BCE-trained) and value_logits (CE-trained) are never on a
+                    # comparable scale, so decide presence/value in the same two stages the loss
+                    # does, rather than a single argmax across all channels (compute_map_metrics).
+                    pred_shape_map = self._presence_pred_shape_map(last_map_logits)
+                    batch_metrics = compute_map_metrics_from_pred_map(
+                        pred_shape_map,
+                        locations.detach().cpu().numpy(),
+                        absence_class=0,
+                    )
+                else:
+                    logits_for_metrics = self._map_logits_for_metrics(last_map_logits)
+                    fn = "sigmoid" if self.map_mode == "bce" else "softmax"
+                    batch_metrics = compute_map_metrics(
+                        logits_for_metrics.cpu().numpy(),
+                        locations.detach().cpu().numpy(),
+                        linkfunction=fn,
+                        absence_class=0,  # this pipeline encodes absence as class 0, not the last class (see loaders.py)
+                    )
 
                 overall_acc = batch_metrics["overall_accuracy"]
                 presence_acc = batch_metrics["presence_accuracy"]
