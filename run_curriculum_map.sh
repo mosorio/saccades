@@ -75,6 +75,12 @@ coverage_resamples="${32:-1}"  # MUST match make_curriculum_datasets.sh's value 
                                 # dataset filename (_covresampN) and also consumed at train time:
                                 # >1 picks a random precomputed resample per access (loaders.py).
 grad_clip_norm="${33:-2.0}"  # gradient-clipping max norm. config.py itself defaults to 2.0.
+lr_decay_start_frac="${34:-}"  # only used when lr_schedule=cosine_warmup. Fraction of n_epochs at which
+                                # the cosine taper starts (epochs before it: flat at the full warmed-up
+                                # LR). Empty: trainers.py's own default (0.85 -- a hold-then-late-taper
+                                # schedule tuned for this project's earlier joint-head runs, not a
+                                # reference-matching choice). Pass e.g. 0.05 to taper immediately after
+                                # warmup instead, closer to the reference's own cosine schedule shape.
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -108,6 +114,7 @@ echo "coverage_f_max=$coverage_f_max"
 echo "timesteps=$timesteps"
 echo "coverage_resamples=$coverage_resamples"
 echo "grad_clip_norm=$grad_clip_norm"
+echo "lr_decay_start_frac=$lr_decay_start_frac"
 
 layernorm_flag=""
 if [ "$use_layernorm" = "1" ]; then
@@ -120,6 +127,10 @@ fi
 lr_flag=""
 if [ -n "$lr" ]; then
   lr_flag="--lr=$lr"
+fi
+lr_decay_start_frac_flag=""
+if [ -n "$lr_decay_start_frac" ]; then
+  lr_decay_start_frac_flag="--lr_decay_start_frac=$lr_decay_start_frac"
 fi
 joint_flag=""
 if [ -n "$joint_hidden_size" ]; then
@@ -168,4 +179,4 @@ python3 main.py \
   --train_n_total_values 3 4 5 6 7 8 9 \
   --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
   --min_num=3 --max_num=9 --map_head_type="$map_head_type" \
-  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
+  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" $lr_decay_start_frac_flag $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
