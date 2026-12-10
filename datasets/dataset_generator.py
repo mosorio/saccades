@@ -348,12 +348,17 @@ class DatasetGenerator:
             occupied_slots = np.array(objects2count + distractors, dtype=np.int64)
             f_max = getattr(config, 'coverage_f_max', 0.5)
             tol = getattr(config, 'coverage_tol', 0.2)
-            k_max = min(round(f_max * len(objects2count)), len(objects2count) - 1)
             rng = np.random.default_rng()
+            # Per scene, how much of it to exclude is itself drawn fresh (f ~ U(0, f_max)), not
+            # always the maximum f_max allows -- otherwise every partial-coverage scene is
+            # excluded at the hardest difficulty every time, instead of training across the full
+            # range from near-full coverage up to f_max.
+            f_drawn = rng.uniform(0.0, f_max)
+            k_target = min(round(f_drawn * len(objects2count)), len(objects2count) - 1)
             excluded = []
-            if k_max > 0:
+            if k_target > 0:
                 for o in rng.permutation(objects2count):
-                    if len(excluded) >= k_max:
+                    if len(excluded) >= k_target:
                         break
                     candidate = excluded + [int(o)]
                     if all(
@@ -1713,8 +1718,10 @@ def main():
              "never decided under a richer sense than the one the model actually receives.")
     parser.add_argument('--coverage_f_max', type=float, default=0.5,
         help="Only used when --coverage=partial. Upper bound on the fraction of a scene's objects "
-             "that may be excluded (k_max = min(round(f_max * numerosity), numerosity - 1)); the "
-             "actual exclusion set is grown greedily up to this cap, so most scenes exclude fewer.")
+             "that may be excluded: each scene draws its own f ~ U(0, f_max), then "
+             "k_target = min(round(f * numerosity), numerosity - 1); the exclusion set is grown "
+             "greedily up to k_target (recoverability permitting), so the training distribution "
+             "spans everywhere from near-full coverage up to f_max, not always the hardest case.")
     parser.add_argument('--coverage_tol', type=float, default=0.2,
         help="Only used when --coverage=partial. Recoverability tolerance (raw multifield evidence "
              "units, 0-1 per field) the ideal observer allows before two maps are distinguishable.")

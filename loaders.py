@@ -21,17 +21,24 @@ class ResampledTensorDataset(Dataset):
     `tensors` order exactly, so a call site can swap TensorDataset(*tensors) for
     ResampledTensorDataset(tensors, resampled_indices) with no other changes needed downstream."""
 
-    def __init__(self, tensors, resampled_indices):
+    def __init__(self, tensors, resampled_indices, deterministic=False):
+        """deterministic=True (eval loaders): pick idx % n_resamples -- a fixed, stable resample
+        per example every access, instead of a fresh random one. Without this, the same test set
+        would score differently run to run (and epoch to epoch) purely from which of the N
+        resamples happened to get drawn, not from any real change in the model -- the reference's
+        own partial-coverage evaluation sets use one fixed exclusion per scene for exactly this
+        reason (dorsal/defaults.py's eval_pool_n_sets=1)."""
         self.tensors = list(tensors)
         self.resampled_indices = set(resampled_indices)
         self.n = self.tensors[0].shape[0]
         self.n_resamples = self.tensors[next(iter(self.resampled_indices))].shape[1]
+        self.deterministic = deterministic
 
     def __len__(self):
         return self.n
 
     def __getitem__(self, idx):
-        r = random.randrange(self.n_resamples)
+        r = (idx % self.n_resamples) if self.deterministic else random.randrange(self.n_resamples)
         return tuple(
             t[idx, r] if i in self.resampled_indices else t[idx]
             for i, t in enumerate(self.tensors)
@@ -208,8 +215,10 @@ def get_curriculum_dataset(config, dataset_split, test_condition=None):
     return data
 
 
-def get_loader(dataset, config, batch_size=None, gaze=None):
-    """Prepare torch DataLoader."""
+def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
+    """Prepare torch DataLoader. is_train=False (eval/test loaders): with --coverage_resamples > 1,
+    pick a fixed resample per example instead of a fresh random one every access, so repeated
+    evaluation of the same model gives the same number (see ResampledTensorDataset)."""
     train_on = config.train_on
     shape_format = config.shape_input
     model_type = config.model_type
@@ -641,7 +650,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
             # input (idx 1), shape_label (idx 5) and n_real_glimpses (idx 13) carry the resample
             # axis built above; everything else (counts, map targets, ...) is the same regardless
             # of which glimpses were taken, so stays indexed normally.
-            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5, 13})
+            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5, 13}, deterministic=not is_train)
         else:
             dset = TensorDataset(*tensors)
         # dset = TensorDataset(input, count_num, dist_num, count_loc, shape_label, pass_count)
@@ -888,7 +897,7 @@ def choose_loader(config):
         test_loaders = []
         for condition in ('ood_combo_inrange_n', 'ood_combo_ood_n', 'seen_combo_ood_n', 'seen_combo_inrange_n'):
             testset = get_curriculum_dataset(config, 'test', test_condition=condition)
-            loader = get_loader(testset, config, batch_size=2500, gaze='free')
+            loader = get_loader(testset, config, batch_size=2500, gaze='free', is_train=False)
             loader.testset = condition
             loader.viewing = 'free'
             loader.shapes = config.shapestr
