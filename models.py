@@ -57,6 +57,7 @@ def choose_model(config, model_dir):
                 'trim_what_input': getattr(config, 'trim_what_input', False),
                 'xy_preencode_size': getattr(config, 'xy_preencode_size', 64),
                 'joint_hidden_size': getattr(config, 'joint_hidden_size', 256),
+                'symbolic_target_format': getattr(config, 'symbolic_target_format', 'flat'),
                 }
     if 'par' in model_type:# == 'rnn_classifier_par':
         # Model with two parallel streams at the level of the map. Only one
@@ -538,6 +539,15 @@ class RNNClassifier2stream(nn.Module):
         self.train_on = kwargs['train_on']
         self.output_size = output_size
         self.n_shapes = kwargs['n_shapes'] if 'n_shapes' in kwargs.keys() else 9
+        # Divisive normalization needs the content stream's per-FIELD width (below), which is
+        # this same n_shapes value -- captured here before self.n_shapes gets repurposed further
+        # down to the map head's output class count (self.map_classes + 1), a different number.
+        self.multifield_active = kwargs.get('symbolic_target_format', 'flat') == 'multifield'
+        self.mf_input_n_values = self.n_shapes
+        self.mf_n_fields = (
+            multifield_coverage.n_fields(multifield_coverage.glimpse_config({'type': 'multifield'}))
+            if self.multifield_active else 1
+        )
         self.act = kwargs['act'] if 'act' in kwargs.keys() else None
         self.detach = kwargs['detach'] if 'detach' in kwargs.keys() else False
         drop = kwargs['dropout'] if 'dropout' in kwargs.keys() else 0
@@ -593,7 +603,8 @@ class RNNClassifier2stream(nn.Module):
                 sigma=kwargs.get('what_divisive_sigma', 1.0),
                 eps=kwargs.get('what_divisive_eps', 1e-6),
             )
-        self.count_K = self.max_num   
+        self.count_K = self.max_num
+
         self.n_shapes = self.map_classes + 1  
         if self.task_type == 'min':
             self.output_size = int(self.max_num//2) 
@@ -686,6 +697,20 @@ class RNNClassifier2stream(nn.Module):
         self.sigmoid = nn.Sigmoid()
         self.LReLU = nn.LeakyReLU(0.1)
 
+    def _apply_content_norm(self, pix):
+        """DivisiveNorm on multifield input must normalize each of the mf_n_fields receptive
+        fields independently (x / (sigma + sum of ITS OWN mf_input_n_values shape channels)),
+        not sum across every field at once -- otherwise one field's evidence magnitude depends
+        on total evidence everywhere else in the scene, a scene-density-dependent confound the
+        reference architecture's own per-field normalization avoids. LayerNorm (a different,
+        this-project-only ablation, not part of the reference) keeps its original whole-vector
+        behavior -- its learned affine parameters are sized for the full pix_size, not a field."""
+        if self.content_norm is None:
+            return pix
+        if self.multifield_active and isinstance(self.content_norm, DivisiveNorm):
+            B = pix.shape[0]
+            return self.content_norm(pix.view(B, self.mf_n_fields, self.mf_input_n_values)).reshape(B, -1)
+        return self.content_norm(pix)
 
     def forward(self, x, hidden):
         # ----- Stream selection & fusion -----
@@ -693,7 +718,7 @@ class RNNClassifier2stream(nn.Module):
             xy = x[:, :self.xy_size]
             pix = x[:, self.xy_size:]
             if self.content_norm is not None:
-                pix = self.content_norm(pix)
+                pix = self._apply_content_norm(pix)
 
             if self.small_model_encoder:
                 if self.trim_what_input:
@@ -716,7 +741,7 @@ class RNNClassifier2stream(nn.Module):
         elif self.train_on == 'shape':
             pix = x
             if self.content_norm is not None:
-                pix = self.content_norm(pix)
+                pix = self._apply_content_norm(pix)
             pix = self.LReLU(self.pix_embedding(pix))
             combined = pix
 
