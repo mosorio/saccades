@@ -12,36 +12,115 @@ from torch.utils.data import TensorDataset, DataLoader, Dataset
 from datasets.curriculum_paths import build_curriculum_filename, resolve_active_n_total_values
 
 
-class ResampledTensorDataset(Dataset):
-    """Drop-in analogue of torch.utils.data.TensorDataset for --coverage_resamples > 1: tensors
-    at `resampled_indices` carry an extra 'resample' axis right after the batch axis (N, R, ...);
-    every access independently picks one resample index (random.randrange -- not torch's RNG, so
-    it doesn't interact with DataLoader worker seeding) for those tensors only. Tensors not in
-    resampled_indices are indexed normally (N, ...). Output tuple order matches the input
-    `tensors` order exactly, so a call site can swap TensorDataset(*tensors) for
-    ResampledTensorDataset(tensors, resampled_indices) with no other changes needed downstream."""
+class CoveragePoolTensorDataset(Dataset):
+    """--coverage=partial: on every access (every epoch, every training step), freshly draws
+    which objects are excluded (from a precomputed pool of n_sets recoverable choices), what order
+    the rest are glimpsed in, and (--timesteps=variable) how many glimpses the sequence gets --
+    then builds that access's input/shape_label/n_real_glimpses by indexing into every real
+    object's own precomputed glimpse evidence (dataset_generator.py's generate_one_example). This
+    replaces cycling a handful of fully-baked sequences with the reference's own per-epoch
+    fixation redraw: a glimpse's evidence depends on WHERE it looks, not WHEN in the sequence, so
+    reordering/retiming only needs index lookups, no evidence recomputation.
 
-    def __init__(self, tensors, resampled_indices, deterministic=False):
-        """deterministic=True (eval loaders): pick idx % n_resamples -- a fixed, stable resample
-        per example every access, instead of a fresh random one. Without this, the same test set
-        would score differently run to run (and epoch to epoch) purely from which of the N
-        resamples happened to get drawn, not from any real change in the model -- the reference's
-        own partial-coverage evaluation sets use one fixed exclusion per scene for exactly this
-        reason (dorsal/defaults.py's eval_pool_n_sets=1)."""
-        self.tensors = list(tensors)
-        self.resampled_indices = set(resampled_indices)
-        self.n = self.tensors[0].shape[0]
-        self.n_resamples = self.tensors[next(iter(self.resampled_indices))].shape[1]
-        self.deterministic = deterministic
+    `other_tensors` are returned unchanged per access (same for every exclusion/order/length draw);
+    output tuple order matches get_loader's non-pool tensors tuple with input/shape_label/
+    n_real_glimpses in place of their old indices, so downstream code needs no further changes."""
+
+    def __init__(self, other_tensors, pool_object_xy, pool_object_evidence, pool_mask, pool_n_real,
+                 n_glimpses, timesteps_variable, timesteps_rho_min, rho_denom, revisit_with_replacement,
+                 coverage_f_max, is_train):
+        self.other_tensors = list(other_tensors)
+        self.pool_object_xy = pool_object_xy
+        self.pool_object_evidence = pool_object_evidence
+        self.pool_mask = pool_mask
+        self.pool_n_real = pool_n_real
+        self.n = pool_n_real.shape[0]
+        self.n_sets = pool_mask.shape[1]
+        self.n_glimpses = n_glimpses
+        self.timesteps_variable = timesteps_variable
+        self.timesteps_rho_min = timesteps_rho_min
+        self.rho_denom = rho_denom
+        self.revisit_with_replacement = revisit_with_replacement
+        self.coverage_f_max = coverage_f_max
+        self.is_train = is_train
 
     def __len__(self):
         return self.n
 
     def __getitem__(self, idx):
-        r = (idx % self.n_resamples) if self.deterministic else random.randrange(self.n_resamples)
-        return tuple(
-            t[idx, r] if i in self.resampled_indices else t[idx]
-            for i, t in enumerate(self.tensors)
+        # Eval: every draw below (set choice, exclusion subset, order, length) uses a generator
+        # seeded by idx instead of the global RNG, so the same example gets the same sequence on
+        # every evaluation -- a stable metric, matching the reference's one-fixed-sequence-per-
+        # scene evaluation (dorsal/defaults.py) instead of only pinning the exclusion-set choice.
+        gen = torch.Generator().manual_seed(int(idx)) if not self.is_train else None
+        py_rng = random.Random(int(idx)) if not self.is_train else random
+
+        def randperm(n):
+            return torch.randperm(n, generator=gen)
+
+        def randint(low, high, size):
+            return torch.randint(low, high, size, generator=gen)
+
+        n_real = int(self.pool_n_real[idx])
+        # The pool stores n_sets MAXIMAL recoverable exclusion sets (grown to k_max =
+        # round(coverage_f_max * n_real) at generation time); the actual exclusion fraction for
+        # THIS access is drawn fresh here (f ~ U(0, coverage_f_max)), matching the reference's own
+        # two-stage design (store maximal, subsample a fresh random k-subset at use-time) rather
+        # than a fixed exclusion count baked in per set.
+        set_sizes = self.pool_mask[idx, :, :n_real].sum(dim=1)  # (n_sets,)
+        f_drawn = py_rng.uniform(0.0, self.coverage_f_max)
+        k = min(round(f_drawn * n_real), n_real - 1) if n_real > 0 else 0
+        ok = set_sizes >= k
+        if ok.any():
+            candidates = torch.nonzero(ok, as_tuple=True)[0]
+            s = candidates[randint(0, candidates.shape[0], (1,))].item()
+        else:
+            s = int(torch.argmax(set_sizes).item())
+            k = min(k, int(set_sizes[s].item()))
+        member_idx = torch.nonzero(self.pool_mask[idx, s, :n_real], as_tuple=True)[0]
+        k = min(k, member_idx.shape[0])
+        excluded_members = member_idx[randperm(member_idx.shape[0])[:k]] if k > 0 else member_idx[:0]
+        excluded = torch.zeros(n_real, dtype=torch.bool)
+        excluded[excluded_members] = True
+
+        fixable = torch.nonzero(~excluded, as_tuple=True)[0]
+        m = fixable.shape[0]
+        if m == 0:
+            fixable = torch.arange(max(n_real, 1))
+            m = fixable.shape[0]
+        perm = fixable[randperm(m)]
+
+        if self.timesteps_variable:
+            rho_max = max(self.timesteps_rho_min, self.n_glimpses / self.rho_denom)
+            rho = py_rng.uniform(self.timesteps_rho_min, rho_max)
+            T = int(np.clip(np.ceil(m * rho), 1, self.n_glimpses))
+        else:
+            T = self.n_glimpses
+
+        if self.revisit_with_replacement:
+            n_remaining = T - m
+            if n_remaining > 0:
+                extra = fixable[randint(0, m, (n_remaining,))]
+                seq = torch.cat([perm, extra])
+            else:
+                seq = perm
+        else:
+            reps = (T + m - 1) // m
+            seq = perm.repeat(reps)
+        seq = seq[randperm(seq.shape[0])][:T]
+        if T < self.n_glimpses:
+            seq = torch.cat([seq, seq[-1].repeat(self.n_glimpses - T)])
+
+        xy_seq = self.pool_object_xy[idx, seq]        # (n_glimpses, 2)
+        ev_seq = self.pool_object_evidence[idx, seq]  # (n_glimpses, pix_size)
+        input_ex = torch.cat([xy_seq, ev_seq], dim=-1)
+        n_real_glimpses = torch.tensor(T, dtype=torch.long)
+        return (
+            self.other_tensors[0][idx], input_ex, self.other_tensors[1][idx], self.other_tensors[2][idx],
+            self.other_tensors[3][idx], ev_seq, self.other_tensors[4][idx],
+            self.other_tensors[5][idx], self.other_tensors[6][idx], self.other_tensors[7][idx],
+            self.other_tensors[8][idx], self.other_tensors[9][idx], self.other_tensors[10][idx],
+            n_real_glimpses,
         )
 
 
@@ -294,27 +373,20 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
     # dataset['shape1'] = dataset['shape']
     # shape_array = dataset['shape'].values
     multifield_active = getattr(config, 'symbolic_target_format', 'flat') == 'multifield'
-    # --coverage_resamples > 1: 'xy_coords_resamples' (and the matching symbolic_shape(_multifield)
-    # _resamples fields) carry an extra 'resample' axis right after the image axis -- a finite
-    # precomputed pool of independently-drawn glimpse sequences of the same scene (see
-    # dataset_generator.py's generate_one_example). ResampledTensorDataset below picks one
-    # index at random per access, approximating re-drawing the partial-coverage exclusion set
-    # and glimpse order every epoch within this project's generate-once architecture.
-    resamples_active = (
-        getattr(config, 'coverage', 'full') == 'partial'
-        and getattr(config, 'coverage_resamples', 1) > 1
-        and 'xy_coords_resamples' in dataset
-    )
-    if multifield_active:
+    # --coverage=partial: 'coverage_pool_*' fields (dataset_generator.py's generate_one_example)
+    # hold every real object's own glimpse evidence plus a pool of independently-drawn exclusion
+    # sets, not a few fully-baked fixation sequences. CoveragePoolTensorDataset (below) draws a
+    # fresh exclusion-set choice, order and --timesteps=variable length on EVERY access (every
+    # epoch), indexing this table -- so shape_label/input are built per-access there instead of
+    # densely here.
+    coverage_pool_active = 'coverage_pool_mask' in dataset
+    if coverage_pool_active:
+        shape_label = None
+    elif multifield_active:
         assert not config.sort, "config.sort is not supported together with --symbolic_target_format=multifield"
-        mf_field = 'symbolic_shape_multifield_resamples' if resamples_active else 'symbolic_shape_multifield'
-        mf_array = dataset[mf_field].values  # (image, [resample,] glimpse, field, character)
-        if resamples_active:
-            nex_mf, n_res_mf, n_gl_mf, n_fields_mf, n_char_mf = mf_array.shape
-            shape_array = mf_array.reshape(nex_mf, n_res_mf, n_gl_mf, n_fields_mf * n_char_mf)
-        else:
-            nex_mf, n_gl_mf, n_fields_mf, n_char_mf = mf_array.shape
-            shape_array = mf_array.reshape(nex_mf, n_gl_mf, n_fields_mf * n_char_mf)
+        mf_array = dataset['symbolic_shape_multifield'].values  # (image, glimpse, field, character)
+        nex_mf, n_gl_mf, n_fields_mf, n_char_mf = mf_array.shape
+        shape_array = mf_array.reshape(nex_mf, n_gl_mf, n_fields_mf * n_char_mf)
     elif 'human' in shape_format:
         try:
             shape_array = dataset['symbolic_shape_humanlike'].values
@@ -322,21 +394,21 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
             print('Shape vector incorrect. Be sure youre not using it')
             shape_array = dataset['symbolic_shape'].values
     else:
-        assert not (resamples_active and config.sort), "config.sort is not supported together with --coverage_resamples"
-        shape_array = dataset['symbolic_shape_resamples'].values if resamples_active else dataset['symbolic_shape'].values
-    if config.sort:
-        shape_arrayA = shape_array[:, :, 0] # Distractor
-        shape_array_rest = shape_array[:, :, 1:] # Everything else
-        shape_array_rest.sort(axis=-1) # ascending order
-        shape_array_rest = shape_array_rest[:, :, ::-1] # descending order
-        if config.same:
-            shape_array_rest = shape_array_rest[:, :, :1] # first only becaue only one kind of shape
-        shape_array =  np.concatenate((np.expand_dims(shape_arrayA, axis=2), shape_array_rest), axis=2)
-    # shape_array /= shape_array.max() # -log distances scaled to  0-1
-    # if shape_array.max() > 1:
-    #     # really only want this to happen if logscaled proximities, 
-    #     shape_array /= 11.340605
-    shape_label = torch.tensor(shape_array).float().to(config.device)
+        shape_array = dataset['symbolic_shape'].values
+    if not coverage_pool_active:
+        if config.sort:
+            shape_arrayA = shape_array[:, :, 0] # Distractor
+            shape_array_rest = shape_array[:, :, 1:] # Everything else
+            shape_array_rest.sort(axis=-1) # ascending order
+            shape_array_rest = shape_array_rest[:, :, ::-1] # descending order
+            if config.same:
+                shape_array_rest = shape_array_rest[:, :, :1] # first only becaue only one kind of shape
+            shape_array =  np.concatenate((np.expand_dims(shape_arrayA, axis=2), shape_array_rest), axis=2)
+        # shape_array /= shape_array.max() # -log distances scaled to  0-1
+        # if shape_array.max() > 1:
+        #     # really only want this to happen if logscaled proximities,
+        #     shape_array /= 11.340605
+        shape_label = torch.tensor(shape_array).float().to(config.device)
 
     ### MAP LABEL ###
     # true_loc = torch.tensor(dataset['locations']).float().to(config.device)
@@ -431,20 +503,18 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
     # --timesteps=variable pads every sequence to n_glimpses by repeating the last real glimpse
     # (dataset_generator.py); trainers.py needs the real, pre-padding count to read the map out at
     # the true stopping point instead of always the last (possibly many-times-repeated) step.
-    if 'n_real_glimpses' not in dataset:
+    # --coverage=partial: CoveragePoolTensorDataset draws this fresh every access instead (the
+    # whole point -- a real length baked once per image is exactly what's being replaced).
+    if coverage_pool_active:
+        n_real_glimpses = None
+    elif 'n_real_glimpses' not in dataset:
         # --timesteps=fixed, or a dataset generated before this field existed: every sequence is
         # already full-length, so the real stopping point is simply the last index.
         n_real_glimpses_array = np.full((dataset.sizes['image'],), config.n_glimpses, dtype=np.int64)
-        if resamples_active:
-            n_real_glimpses_array = np.tile(n_real_glimpses_array[:, None], (1, dataset.sizes['resample']))
-    elif resamples_active and 'n_real_glimpses_resamples' in dataset:
-        n_real_glimpses_array = dataset['n_real_glimpses_resamples'].values.astype(np.int64)  # (image, resample)
-    elif resamples_active:
-        base = dataset['n_real_glimpses'].values.astype(np.int64)
-        n_real_glimpses_array = np.tile(base[:, None], (1, dataset.sizes['resample']))
+        n_real_glimpses = torch.tensor(n_real_glimpses_array).long().to(config.device)
     else:
         n_real_glimpses_array = dataset['n_real_glimpses'].values.astype(np.int64)
-    n_real_glimpses = torch.tensor(n_real_glimpses_array).long().to(config.device)
+        n_real_glimpses = torch.tensor(n_real_glimpses_array).long().to(config.device)
 
     ### IMAGE INPUT ###
     if config.whole_image:
@@ -456,6 +526,10 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
             nex, h, w = image_array.shape
             image_array = image_array.reshape(nex, -1)
             image_input = torch.tensor(image_array).float().to(config.device)
+    elif coverage_pool_active:
+        # --coverage=partial: built per-access by CoveragePoolTensorDataset instead (see below).
+        shape_input = None
+        xy = None
     else: # only create the separate inputs for the two streams if a two stream model
         ### PIXEL/SHAPE INPUT ###
         # Don't normalize if you want to test transfer to OOD luminance values
@@ -489,7 +563,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                         glimpse_array = dataset['logpolar_pixels_humanlike'].values
                     except:
                         glimpse_array = dataset['humanlike_logpolar_pixels'].values
-                        
+
                     nex, n_gl, h, w = glimpse_array.shape
                     assert n_glimpses == n_gl
                     print(f'pixel range: {glimpse_array.min()}-{glimpse_array.max()}')
@@ -500,7 +574,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                     # glimpse_array /= glimpse_array.max()
                     nex, n_gl, h, w = glimpse_array.shape
                     assert n_glimpses == n_gl
-                        
+
                     # glimpse_array -= glimpse_array.min()
                     # glimpse_array /= glimpse_array.max()
                     print(f'pixel range: {glimpse_array.min()}-{glimpse_array.max()}')
@@ -509,7 +583,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                 elif gaze == 'mixed':
                     # Take one half free viewing, second half centre fixated
                     # select halves randomly so as to not indtroduce biases
-                    
+
                     glimpse_array = dataset['logpolar_pixels'].values
                     # glimpse_array -= glimpse_array.min()
                     # glimpse_array /= glimpse_array.max()
@@ -519,7 +593,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                     free = glimpse_array[half_idx[::2]]
                     del glimpse_array
                     free = torch.tensor(free)
-                    
+
                     # Fixed central fixation
                     logpolar_centre = dataset['centre_fixation'].values
                     # logpolar_centre -= logpolar_centre.min()
@@ -528,7 +602,7 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                     nex2, h, w = fixed.shape
                     del logpolar_centre
                     fixed = torch.tensor(fixed).unsqueeze(1).expand(nex2, n_glimpses, h, w)
-                    
+
                     # Merge free and fixed
                     shape_input = torch.empty((nex, n_gl, h, w))
                     shape_input[half_idx[::2]] = free
@@ -544,14 +618,14 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                     # glimpse_array /= glimpse_array.max()
                     print(f'pixel range: {glimpse_array.min()}-{glimpse_array.max()}')
                     shape_input = torch.tensor(glimpse_array)
-                    
+
                 if 'unserial' in model_type:
                     shape_input = shape_input.float().reshape((nex, -1))
                 # elif convolutional:
                 #     shape_input = shape_input.unsqueeze(0)
                 else:
                     shape_input = shape_input.float().view((nex, n_glimpses, -1))
-        
+
         ### XY LOCATION INPUT ###
         if train_on == 'both' or train_on == 'xy':
             if config.place_code and 'human'  not in shape_format:
@@ -565,14 +639,14 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                 coordinates = np.concatenate((image_idx[:, np.newaxis], glimpse_idx[:, np.newaxis], coordinates.reshape((-1,2))), axis=1).T
                 xy = torch.sparse_coo_tensor(coordinates, torch.ones((nex*n_glimpses)), (nex, n_glimpses, image_width, image_height))
                 xy = xy.to_dense().view((nex, n_glimpses, -1)).float()
-                
+
                 # Sparse Tensor flattened - Can't give mixed sparse and dense dimensions so this didn't work. Need to index glimpse somewhow
                 # flat = np.ravel_multi_index(coordinates.reshape(nex*n_glimpses, 2).T, dims=(image_width, image_height))
                 # coordinates = np.concatenate((image_idx[:, np.newaxis], glimpse_idx[:, np.newaxis], flat[:, np.newaxis]), axis=1).T
                 # xy = torch.sparse_coo_tensor(coordinates, torch.ones((nex*n_glimpses)), (nex, n_glimpses, image_width*image_height))
                 # xy = xy.to_dense().to_sparse(sparse_dim=2)
-                
-                
+
+
                 # Dense Tensor  - THIS IS TOO SLOW, faster to create as Sparse Tensor and then convert to dense if you want to stay in dense
                 # xy_array = torch.zeros((nex, n_glimpses, image_height, image_width), dtype=torch.int8)
                 # xy_array[:, :, coordinates[:,:,1], coordinates[:,:,0]] = 1
@@ -599,26 +673,39 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                             xy_array[half_idx[::2]] = free[half_idx[::2]]
                             xy_array[half_idx[1::2]] = fixed[half_idx[1::2]]
                     else:
-                        xy_field = 'glimpse_coords_scaled_resamples' if resamples_active else 'glimpse_coords_scaled'
-                        xy_array = dataset[xy_field].values # scaled to [0, 1] from the pixel coordinates
+                        xy_array = dataset['glimpse_coords_scaled'].values # scaled to [0, 1] from the pixel coordinates
                 if misalign:
                     # shuffle the sequence order of the glimpse positions so that they are misaligned with the glimpse contents
                     # shuffle each sequence separately so that the mapping is not consistent
                     # size should be nex, seq_len, 2
-                    assert not resamples_active, "misalign is not supported together with --coverage_resamples"
                     for i in range(nex):
                         new_order = np.random.permutation(n_glimpses)
                         xy_array[i] = xy_array[i, new_order, :]
-                        
+
                 xy = torch.tensor(xy_array).float()
             if 'logpolar' not in shape_format:
                 xy = xy.to(config.device)
             if 'unserial' in model_type:
                 xy = xy.view((nex, -1))
 
+    if coverage_pool_active:
+        # --coverage=partial: every real object's own glimpse evidence, read once here; the fresh
+        # per-access exclusion/order/length sampling happens in CoveragePoolTensorDataset below.
+        pool_object_xy = torch.tensor(dataset['coverage_pool_object_xy_scaled'].values).float()  # (nex, max_n, 2)
+        if multifield_active:
+            mf = dataset['coverage_pool_object_evidence_multifield'].values  # (nex, max_n, n_fields, 25)
+            nex_p, max_n_p, n_fields_p, n_char_p = mf.shape
+            pool_object_evidence = torch.tensor(mf.reshape(nex_p, max_n_p, n_fields_p * n_char_p)).float()
+        else:
+            pool_object_evidence = torch.tensor(dataset['coverage_pool_object_evidence'].values).float()  # (nex, max_n, 25)
+        pool_mask = torch.tensor(dataset['coverage_pool_mask'].values).bool()  # (nex, n_sets, max_n)
+        pool_n_real = torch.tensor(dataset['coverage_pool_n_real'].values).long()  # (nex,)
+
     # Create merged input (or not)
     if config.whole_image:
         input = image_input
+    elif coverage_pool_active:
+        input = None  # built per-access by CoveragePoolTensorDataset
     elif train_on == 'xy':
         input = xy
     elif train_on == 'shape':
@@ -642,17 +729,27 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
     #     dset = TensorDataset(index, xy, shape_input, count_num, dist_num, count_loc, shape_label, pass_count)
     elif model_type == 'map2num_decoder':
         dset = TensorDataset(index, count_loc, count_num, dist_num, count_loc, pass_count)
+    elif coverage_pool_active:
+        other_tensors = (index, count_num, dist_num, count_loc, pass_count,
+                          object_coords, shape_map, locations_class_min, locations_class_max,
+                          numerosity_min_tensor, numerosity_max_tensor)
+        train_vals = getattr(config, 'train_n_total_values_list', None) or getattr(config, 'train_n_total_values', None)
+        rho_denom = max(train_vals) if train_vals else config.n_glimpses
+        dset = CoveragePoolTensorDataset(
+            other_tensors, pool_object_xy, pool_object_evidence, pool_mask, pool_n_real,
+            n_glimpses=config.n_glimpses,
+            timesteps_variable=(getattr(config, 'timesteps', 'fixed') == 'variable'),
+            timesteps_rho_min=getattr(config, 'timesteps_rho_min', 1.0),
+            rho_denom=rho_denom,
+            revisit_with_replacement=getattr(config, 'revisit_with_replacement', False),
+            coverage_f_max=getattr(config, 'coverage_f_max', 0.5),
+            is_train=is_train,
+        )
     else:
         tensors = (index, input, count_num, dist_num, count_loc, shape_label, pass_count,
                    object_coords, shape_map, locations_class_min, locations_class_max,
                    numerosity_min_tensor, numerosity_max_tensor, n_real_glimpses)
-        if resamples_active:
-            # input (idx 1), shape_label (idx 5) and n_real_glimpses (idx 13) carry the resample
-            # axis built above; everything else (counts, map targets, ...) is the same regardless
-            # of which glimpses were taken, so stays indexed normally.
-            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5, 13}, deterministic=not is_train)
-        else:
-            dset = TensorDataset(*tensors)
+        dset = TensorDataset(*tensors)
         # dset = TensorDataset(input, count_num, dist_num, count_loc, shape_label, pass_count)
         # dset = TensorDataset(input, target, all_loc, shape_label, pass_count)
         # dset = TensorDataset(input, target, true_loc, None, shape_label, pass_count)

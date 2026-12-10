@@ -541,6 +541,53 @@ class DatasetGenerator:
             k = np.ones_like(d)
         return np.where(within, k, 0.0)[:, :, None]
 
+    def _draw_coverage_pool(self, to_count, distractors, shape_map, config, n_sets):
+        """n_sets independently-grown MAXIMAL recoverable exclusion sets over `to_count`
+        (objects2count) -- each greedily grown as large as possible up to k_max =
+        min(round(coverage_f_max * N), N - 1), exactly matching the reference's
+        dorsal/coverage.py maximal_recoverable_sets (same k_max formula, same greedy-grow-while-
+        recoverable algorithm). This pool only has to be computed once, at generation time --
+        growing it bigger doesn't cost anything the actual training exclusion fraction depends on,
+        since loaders.py's CoveragePoolTensorDataset draws its OWN fresh f ~ U(0, coverage_f_max)
+        every access and takes a random k-subset of whichever stored set is large enough, matching
+        the reference's own two-stage design (store maximal, subsample fresh at use-time) rather
+        than baking one fixed exclusion fraction per set. Returns a boolean (n_sets, len(to_count))
+        mask, True = excluded (member of that set, not necessarily what gets excluded this access)."""
+        N = len(to_count)
+        if N == 0:
+            return np.zeros((n_sets, 0), dtype=bool)
+        shape_map_vec = np.full(self.grid_size, -1)
+        for slot, shp in shape_map.items():
+            shape_map_vec[slot] = shp
+        feature_map = np.where(shape_map_vec == -1, self.n_shapes, shape_map_vec).astype(np.int64)
+        if getattr(config, 'symbolic_target_format', 'flat') == 'multifield':
+            Ks = [multifield_coverage.kernel_table(cfg, self.grid_size) for cfg in self.coverage_check_cfgs]
+        else:
+            Ks = [self._pooled_kernel_table()]
+        occupied_slots = np.array(list(to_count) + list(distractors), dtype=np.int64)
+        f_max = getattr(config, 'coverage_f_max', 0.5)
+        tol = getattr(config, 'coverage_tol', 0.2)
+        k_max = min(round(f_max * N), N - 1)
+        rng = np.random.default_rng()
+        pool = np.zeros((n_sets, N), dtype=bool)
+        for s in range(n_sets):
+            excluded = []
+            if k_max > 0:
+                for o in rng.permutation(to_count):
+                    if len(excluded) >= k_max:
+                        break
+                    candidate = excluded + [int(o)]
+                    if all(
+                        multifield_coverage.recoverable(
+                            [feature_map], [self.n_shapes], occupied_slots, candidate, K, tol
+                        )
+                        for K in Ks
+                    ):
+                        excluded = candidate
+            for o in excluded:
+                pool[s, to_count.index(o)] = True
+        return pool
+
     @staticmethod
     def random_positive_composition(total, parts):
         """Sample positive integer counts that sum to total."""
@@ -887,41 +934,42 @@ class DatasetGenerator:
             item_slots = item_coords = None
             shape_coords_multifield = None
 
-        # --coverage_resamples > 1: redraw the glimpse sequence (exclusion set, order, and
-        # --timesteps=variable length) independently n_resamples-1 more times, pinning the SAME
-        # scene layout (to_count/distractors) and shape assignment so only "which glimpses were
-        # taken" differs -- stored as a new leading 'resample' dim (see pandas_to_xr), picked
-        # randomly per access at train time (loaders.py) to approximate re-drawing every epoch.
-        n_resamples = getattr(config, 'coverage_resamples', 1) if getattr(config, 'coverage', 'full') == 'partial' else 1
-        if n_resamples > 1:
+        # --coverage=partial: a precomputed pool of n_sets independently-drawn recoverable
+        # exclusion sets, plus every real object's own (jittered) glimpse evidence computed once
+        # -- not a few fully-baked fixation sequences. A glimpse's evidence depends on WHERE it
+        # looks, not WHEN in the sequence, so loaders.py's on-the-fly sampler can draw a fresh
+        # exclusion-set choice, order and --timesteps=variable length every single access (every
+        # epoch) by indexing this table, with no evidence recomputation needed -- matching the
+        # reference's own per-epoch fixation redraw instead of cycling a handful of fixed options.
+        n_sets = getattr(config, 'coverage_resamples', 1) if getattr(config, 'coverage', 'full') == 'partial' else 0
+        if n_sets > 0:
             if item_slots is None:
                 item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in to_count or i in distractors)])
                 item_coords = np.array([self.possible_centroids[i] for i in item_slots])
-            xy_resamples = [xy_coords]
-            shape_resamples = [shape_coords]
-            mf_resamples = [shape_coords_multifield] if shape_coords_multifield is not None else None
-            gl_n_resamples = [gl_n_base]
-            for _ in range(n_resamples - 1):
-                xy_i, _, _, _, _ = self.get_xy_coords(
-                    num, n_disract, noise_level, challenge, policy, config=config,
-                    shapes_set=shapes_set, distinctiveness=distinctiveness, task_type=task_type,
-                    chosen_pair=chosen_pair, forced_shape_assign=self._coverage_shape_assign,
-                    forced_objects2count=to_count, forced_distractors=distractors,
-                )
-                gl_n_resamples.append(self._last_real_glimpses)
-                xy_resamples.append(xy_i)
-                shape_resamples.append(self.calculate_proximity(xy_i, item_coords, item_slots, shape_map))
-                if mf_resamples is not None:
-                    mf_resamples.append(self.calculate_proximity_multifield(xy_i, item_coords, item_slots, shape_map))
-            xy_coords_resamples = np.stack(xy_resamples)
-            symbolic_shape_resamples = np.stack(shape_resamples)
-            symbolic_shape_multifield_resamples = np.stack(mf_resamples) if mf_resamples is not None else None
-            n_real_glimpses_resamples = np.array(gl_n_resamples, dtype=np.int64)
+            coverage_pool_mask = self._draw_coverage_pool(to_count, distractors, shape_map, config, n_sets)
+            nl = 0.1 * noise_level
+            per_object_xy = np.zeros((len(to_count), 2), dtype=np.float32)
+            for i, obj in enumerate(to_count):
+                ox, oy = self.possible_centroids[obj]
+                while True:
+                    noise_x, noise_y = np.random.multivariate_normal([0, 0], [[nl**2, 0], [0, nl**2]], 1)[0]
+                    coordx, coordy = noise_x + ox, noise_y + oy
+                    if 0 <= coordx <= 1 and 0 <= coordy <= 1:
+                        break
+                per_object_xy[i] = (coordx, coordy)
+            # calculate_proximity hardcodes its output to (self.n_glimpses, n_shapes) regardless
+            # of input length (unlike calculate_proximity_multifield, which matches it exactly) --
+            # slice to the real per-object count before using.
+            per_object_evidence = self.calculate_proximity(per_object_xy, item_coords, item_slots, shape_map)[:len(to_count)]
+            per_object_evidence_multifield = (
+                self.calculate_proximity_multifield(per_object_xy, item_coords, item_slots, shape_map)
+                if getattr(config, 'symbolic_target_format', 'flat') == 'multifield' else None
+            )
         else:
-            xy_coords_resamples = None
-            symbolic_shape_resamples = None
-            symbolic_shape_multifield_resamples = None
-            n_real_glimpses_resamples = None
+            coverage_pool_mask = None
+            per_object_xy = None
+            per_object_evidence = None
+            per_object_evidence_multifield = None
 
         # print("To count", to_count)
         # Generate one-hot encoding of shape identity for each glimpse
@@ -1062,12 +1110,26 @@ class DatasetGenerator:
         if shape_coords_multifield is not None:
             example_dict['symbolic_shape_multifield'] = shape_coords_multifield
         example_dict['n_real_glimpses'] = gl_n_base
-        if xy_coords_resamples is not None:
-            example_dict['xy_coords_resamples'] = xy_coords_resamples
-            example_dict['symbolic_shape_resamples'] = symbolic_shape_resamples
-            example_dict['n_real_glimpses_resamples'] = n_real_glimpses_resamples
-            if symbolic_shape_multifield_resamples is not None:
-                example_dict['symbolic_shape_multifield_resamples'] = symbolic_shape_multifield_resamples
+        if coverage_pool_mask is not None:
+            # Padded to n_glimpses along the object axis (N, the real object count, is always <=
+            # n_glimpses) purely for uniform array storage; coverage_pool_n_real marks the valid
+            # prefix loaders.py actually uses.
+            max_n = self.n_glimpses
+            n_real = per_object_xy.shape[0]
+            pad_xy = np.zeros((max_n, 2), dtype=np.float32)
+            pad_xy[:n_real] = per_object_xy
+            pad_ev = np.zeros((max_n,) + per_object_evidence.shape[1:], dtype=per_object_evidence.dtype)
+            pad_ev[:n_real] = per_object_evidence
+            pad_mask = np.zeros((coverage_pool_mask.shape[0], max_n), dtype=bool)
+            pad_mask[:, :n_real] = coverage_pool_mask
+            example_dict['coverage_pool_object_xy'] = pad_xy
+            example_dict['coverage_pool_object_evidence'] = pad_ev
+            example_dict['coverage_pool_mask'] = pad_mask
+            example_dict['coverage_pool_n_real'] = n_real
+            if per_object_evidence_multifield is not None:
+                pad_mf = np.zeros((max_n,) + per_object_evidence_multifield.shape[1:], dtype=per_object_evidence_multifield.dtype)
+                pad_mf[:n_real] = per_object_evidence_multifield
+                example_dict['coverage_pool_object_evidence_multifield'] = pad_mf
         if scene_spec is not None:
             example_dict.update({
                 'k_unique': int(scene_spec['k_unique']),
@@ -1365,32 +1427,31 @@ class DatasetGenerator:
             mf = mf.reshape(mf.shape[0], mf.shape[1], n_fields_, 25)
             ds['symbolic_shape_multifield'] = (["image", "glimpse", "field", "character"], mf)
             ds = ds.assign_coords(field=range(n_fields_))
-        if 'xy_coords_resamples' in df.columns:
-            # --coverage_resamples > 1: a 'resample' dim of independently-drawn glimpse sequences
-            # of the SAME scene (see generate_one_example) -- loaders.py picks one at random per
-            # access. glimpse_coords_scaled_resamples applies the exact same 1x1->pixel->[0,1]
-            # scaling add_logpolar_glimpses_xr applies per-image below (self.border/pixel_height/
-            # pixel_width only -- scene-independent -- so it's safe to apply directly here instead
-            # of repeating the (expensive, image-rendering) per-image loop for every resample).
-            xyr = np.stack(df['xy_coords_resamples'].to_numpy())  # (image, resample, glimpse, 2)
-            n_res = xyr.shape[1]
-            ds['xy_coords_resamples'] = (["image", "resample", "glimpse", "coordinate"], xyr)
-            ds['glimpse_coords_scaled_resamples'] = (
-                ["image", "resample", "glimpse", "coordinate"], self._scale_glimpse_coords(xyr)
+        if 'coverage_pool_mask' in df.columns:
+            # --coverage=partial: n_sets independently-drawn recoverable exclusion sets (coverage_
+            # pool_mask) plus every real object's own glimpse evidence (coverage_pool_object_*),
+            # computed once per scene -- not a few fully-baked fixation sequences. loaders.py's
+            # on-the-fly sampler picks a set and draws fresh order/length from it on every access.
+            # 'object' dim padded to n_glimpses for uniform storage; coverage_pool_n_real marks the
+            # valid prefix. glimpse_coords_scaled-style scaling applied directly here (scene-
+            # independent transform, see _scale_glimpse_coords) rather than per-image downstream.
+            oxy = np.stack(df['coverage_pool_object_xy'].to_numpy())  # (image, object, 2)
+            ds['coverage_pool_object_xy'] = (["image", "object", "coordinate"], oxy)
+            ds['coverage_pool_object_xy_scaled'] = (
+                ["image", "object", "coordinate"], self._scale_glimpse_coords(oxy)
             )
-            ds = ds.assign_coords(resample=range(n_res))
-            shr = np.stack(df['symbolic_shape_resamples'].to_numpy())  # (image, resample, glimpse, character)
-            ds['symbolic_shape_resamples'] = (["image", "resample", "glimpse", "character"], shr)
-            if 'symbolic_shape_multifield_resamples' in df.columns:
+            ds = ds.assign_coords(object=range(oxy.shape[1]))
+            ev = np.stack(df['coverage_pool_object_evidence'].to_numpy())  # (image, object, character)
+            ds['coverage_pool_object_evidence'] = (["image", "object", "character"], ev)
+            if 'coverage_pool_object_evidence_multifield' in df.columns:
                 n_fields_ = multifield_coverage.n_fields(self.multifield_cfg)
-                mfr = np.stack(df['symbolic_shape_multifield_resamples'].to_numpy())  # (image, resample, glimpse, n_fields*25)
-                mfr = mfr.reshape(mfr.shape[0], mfr.shape[1], mfr.shape[2], n_fields_, 25)
-                ds['symbolic_shape_multifield_resamples'] = (
-                    ["image", "resample", "glimpse", "field", "character"], mfr
-                )
-            if 'n_real_glimpses_resamples' in df.columns:
-                nr = np.stack(df['n_real_glimpses_resamples'].to_numpy()).astype(np.int64)  # (image, resample)
-                ds['n_real_glimpses_resamples'] = (["image", "resample"], nr)
+                mf = np.stack(df['coverage_pool_object_evidence_multifield'].to_numpy())  # (image, object, n_fields*25)
+                mf = mf.reshape(mf.shape[0], mf.shape[1], n_fields_, 25)
+                ds['coverage_pool_object_evidence_multifield'] = (["image", "object", "field", "character"], mf)
+            mask = np.stack(df['coverage_pool_mask'].to_numpy())  # (image, set, object)
+            ds['coverage_pool_mask'] = (["image", "set", "object"], mask)
+            ds = ds.assign_coords(set=range(mask.shape[1]))
+            ds['coverage_pool_n_real'] = (["image"], np.stack(df['coverage_pool_n_real'].to_numpy()).astype(np.int64))
         return ds
 
     def _scale_glimpse_coords(self, coords_1x1):
@@ -1726,13 +1787,14 @@ def main():
         help="Only used when --coverage=partial. Recoverability tolerance (raw multifield evidence "
              "units, 0-1 per field) the ideal observer allows before two maps are distinguishable.")
     parser.add_argument('--coverage_resamples', type=int, default=1,
-        help="Only used when --coverage=partial. Number of independent glimpse-sequence/"
-             "exclusion-set draws to precompute per scene (same scene layout and shape assignment "
-             "-- only which objects get excluded and the glimpse order/variable-T length differ). "
-             "1 (default): one fixed sequence baked into the dataset forever. >1: stored as a new "
-             "'resample' dimension; loaders.py then randomly picks a resample index per example on "
-             "every access (training and test) -- a finite precomputed pool redrawn per access, "
-             "approximating redrawing the exclusion set and glimpse order every epoch.")
+        help="Only used when --coverage=partial. n_sets: how many independently-drawn recoverable "
+             "exclusion sets to precompute per scene (matching the reference's own pool size, e.g. "
+             "3). Only the exclusion SET is precomputed -- its own random fraction f ~ U(0, "
+             "coverage_f_max) drawn per set; the glimpse order and --timesteps=variable length are "
+             "NOT baked in at all, loaders.py's CoveragePoolTensorDataset draws those fresh on "
+             "every single access (every epoch), indexing each real object's own precomputed "
+             "glimpse evidence -- so nothing beyond the exclusion-set choice is ever repeated "
+             "verbatim across epochs.")
     parser.add_argument('--timesteps', type=str, default='fixed', choices=['fixed', 'variable'],
         help="'fixed' (default, legacy): every scene gets the full --n_glimpses sequence. "
              "'variable': per scene, draw rho ~ U(--timesteps_rho_min, n_glimpses / max(train "
