@@ -418,6 +418,25 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
     numerosity_min_tensor = torch.tensor(dataset['numerosity_min'].values).long().to(config.device)
     numerosity_max_tensor = torch.tensor(dataset['numerosity_max'].values).long().to(config.device)
 
+    ### REAL GLIMPSE COUNT ###
+    # --timesteps=variable pads every sequence to n_glimpses by repeating the last real glimpse
+    # (dataset_generator.py); trainers.py needs the real, pre-padding count to read the map out at
+    # the true stopping point instead of always the last (possibly many-times-repeated) step.
+    if 'n_real_glimpses' not in dataset:
+        # --timesteps=fixed, or a dataset generated before this field existed: every sequence is
+        # already full-length, so the real stopping point is simply the last index.
+        n_real_glimpses_array = np.full((dataset.sizes['image'],), config.n_glimpses, dtype=np.int64)
+        if resamples_active:
+            n_real_glimpses_array = np.tile(n_real_glimpses_array[:, None], (1, dataset.sizes['resample']))
+    elif resamples_active and 'n_real_glimpses_resamples' in dataset:
+        n_real_glimpses_array = dataset['n_real_glimpses_resamples'].values.astype(np.int64)  # (image, resample)
+    elif resamples_active:
+        base = dataset['n_real_glimpses'].values.astype(np.int64)
+        n_real_glimpses_array = np.tile(base[:, None], (1, dataset.sizes['resample']))
+    else:
+        n_real_glimpses_array = dataset['n_real_glimpses'].values.astype(np.int64)
+    n_real_glimpses = torch.tensor(n_real_glimpses_array).long().to(config.device)
+
     ### IMAGE INPUT ###
     if config.whole_image:
         image_array = dataset['noised_image'].values
@@ -617,12 +636,12 @@ def get_loader(dataset, config, batch_size=None, gaze=None):
     else:
         tensors = (index, input, count_num, dist_num, count_loc, shape_label, pass_count,
                    object_coords, shape_map, locations_class_min, locations_class_max,
-                   numerosity_min_tensor, numerosity_max_tensor)
+                   numerosity_min_tensor, numerosity_max_tensor, n_real_glimpses)
         if resamples_active:
-            # input (idx 1) and shape_label (idx 5) carry the resample axis built above;
-            # everything else (counts, map targets, ...) is the same regardless of which
-            # glimpses were taken, so stays indexed normally.
-            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5})
+            # input (idx 1), shape_label (idx 5) and n_real_glimpses (idx 13) carry the resample
+            # axis built above; everything else (counts, map targets, ...) is the same regardless
+            # of which glimpses were taken, so stays indexed normally.
+            dset = ResampledTensorDataset(tensors, resampled_indices={1, 5, 13})
         else:
             dset = TensorDataset(*tensors)
         # dset = TensorDataset(input, count_num, dist_num, count_loc, shape_label, pass_count)

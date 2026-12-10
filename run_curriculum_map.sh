@@ -81,6 +81,11 @@ lr_decay_start_frac="${34:-}"  # only used when lr_schedule=cosine_warmup. Fract
                                 # schedule tuned for this project's earlier joint-head runs, not a
                                 # reference-matching choice). Pass e.g. 0.05 to taper immediately after
                                 # warmup instead, closer to the reference's own cosine schedule shape.
+lr_decay_floor="${35:-0.0}"  # only used when lr_schedule=cosine_warmup. Minimum LR at the end of the
+                              # taper, as a fraction of the warmed-up LR. 0.0 (default): decays all the
+                              # way to 0, which also silently zeroes AdamW's weight decay for the rest of
+                              # training (its step scales with the current LR). Pass 0.1 to match the
+                              # reference's own floor.
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -115,6 +120,7 @@ echo "timesteps=$timesteps"
 echo "coverage_resamples=$coverage_resamples"
 echo "grad_clip_norm=$grad_clip_norm"
 echo "lr_decay_start_frac=$lr_decay_start_frac"
+echo "lr_decay_floor=$lr_decay_floor"
 
 layernorm_flag=""
 if [ "$use_layernorm" = "1" ]; then
@@ -179,4 +185,4 @@ python3 main.py \
   --train_n_total_values 3 4 5 6 7 8 9 \
   --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
   --min_num=3 --max_num=9 --map_head_type="$map_head_type" \
-  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" $lr_decay_start_frac_flag $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
+  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" --lr_decay_floor="$lr_decay_floor" $lr_decay_start_frac_flag $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag

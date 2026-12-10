@@ -280,6 +280,13 @@ def get_config():
         help="Only used when --lr_schedule=cosine_warmup. Fraction of --n_epochs at which the cosine "
              "taper begins (LR held at its full warmed-up value before this point). Defaults to 0.85 "
              "if omitted -- i.e. only the last 15%% of training decays.")
+    parser.add_argument('--lr_decay_floor', type=float, default=0.0,
+        help="Only used when --lr_schedule=cosine_warmup. The cosine taper's minimum, as a fraction of "
+             "the warmed-up LR (0: decays all the way to 0, the legacy default). AdamW's weight decay "
+             "step scales with the current LR, so an LR of exactly 0 also silently switches off weight "
+             "decay for the rest of training -- right when its regularizing effect matters most. Pass "
+             "e.g. 0.1 to keep a residual 10%% LR (and weight decay) at the end, as the reference regime "
+             "does.")
     parser.add_argument('--grad_clip_norm', type=float, default=2.0,
         help="Max gradient norm for nn.utils.clip_grad_norm_, applied every training step. 2.0 matches "
              "the long-standing hardcoded value; lower it (e.g. 0.5-1.0) to test whether a tighter clip "

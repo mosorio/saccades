@@ -339,7 +339,12 @@ class DatasetGenerator:
             for d in distractors:
                 shape_map_vec[d] = 0  # distractor_shape, see get_shape_coords
             feature_map = np.where(shape_map_vec == -1, self.n_shapes, shape_map_vec).astype(np.int64)
-            Ks = [multifield_coverage.kernel_table(cfg, self.grid_size) for cfg in self.coverage_check_cfgs]
+            if getattr(config, 'symbolic_target_format', 'flat') == 'multifield':
+                Ks = [multifield_coverage.kernel_table(cfg, self.grid_size) for cfg in self.coverage_check_cfgs]
+            else:
+                # flat/pooled evidence has no per-ring/sector resolution -- check recoverability
+                # under the matching pooled kernel instead of the (unearned) multi-field one.
+                Ks = [self._pooled_kernel_table()]
             occupied_slots = np.array(objects2count + distractors, dtype=np.int64)
             f_max = getattr(config, 'coverage_f_max', 0.5)
             tol = getattr(config, 'coverage_tol', 0.2)
@@ -514,6 +519,22 @@ class DatasetGenerator:
 
         # logscale
         return shape_coords
+
+    def _pooled_kernel_table(self):
+        """K (gaze slot, object slot, field=1): the exact same radius cutoff (self.shape_max_dist)
+        and falloff (log if self.logscale, else linear) calculate_proximity uses for flat/pooled
+        evidence -- as a single aggregate field, for the --coverage=partial recoverability check
+        when --symbolic_target_format=flat, so the check matches what the model actually receives
+        (the multi-field kernel assumes per-ring/sector resolution flat evidence doesn't have)."""
+        d = euclidean_distances(self.centroid_array, self.centroid_array)
+        within = d <= self.shape_max_dist + self.eps
+        if self.logscale:
+            k = -np.log(d + 1e-10)
+        elif self.shape_max_dist != 0:
+            k = np.clip(1.0 - d / self.shape_max_dist, 0.0, None)
+        else:
+            k = np.ones_like(d)
+        return np.where(within, k, 0.0)[:, :, None]
 
     @staticmethod
     def random_positive_composition(total, parts):
@@ -840,6 +861,10 @@ class DatasetGenerator:
             shapes_set=shapes_set, distinctiveness=distinctiveness, task_type=task_type,
             chosen_pair=chosen_pair, forced_shape_assign=forced_shape_assign,
         )
+        # --timesteps=variable: the real (pre-padding) glimpse count get_xy_coords just drew,
+        # saved so trainers.py can read the map out at the real stopping point instead of always
+        # the last (possibly many-times-repeated) padding step -- see n_real_glimpses below.
+        gl_n_base = self._last_real_glimpses
         # print(f'num: {num}, objects: {objects}, to_count: {to_count}, distractors: {distractors}')
         if getattr(config, 'coverage', 'full') == 'partial' and self._coverage_shape_assign is not None:
             # Reuse the exact shape assignment get_xy_coords already decided the exclusion set
@@ -870,6 +895,7 @@ class DatasetGenerator:
             xy_resamples = [xy_coords]
             shape_resamples = [shape_coords]
             mf_resamples = [shape_coords_multifield] if shape_coords_multifield is not None else None
+            gl_n_resamples = [gl_n_base]
             for _ in range(n_resamples - 1):
                 xy_i, _, _, _, _ = self.get_xy_coords(
                     num, n_disract, noise_level, challenge, policy, config=config,
@@ -877,6 +903,7 @@ class DatasetGenerator:
                     chosen_pair=chosen_pair, forced_shape_assign=self._coverage_shape_assign,
                     forced_objects2count=to_count, forced_distractors=distractors,
                 )
+                gl_n_resamples.append(self._last_real_glimpses)
                 xy_resamples.append(xy_i)
                 shape_resamples.append(self.calculate_proximity(xy_i, item_coords, item_slots, shape_map))
                 if mf_resamples is not None:
@@ -884,10 +911,12 @@ class DatasetGenerator:
             xy_coords_resamples = np.stack(xy_resamples)
             symbolic_shape_resamples = np.stack(shape_resamples)
             symbolic_shape_multifield_resamples = np.stack(mf_resamples) if mf_resamples is not None else None
+            n_real_glimpses_resamples = np.array(gl_n_resamples, dtype=np.int64)
         else:
             xy_coords_resamples = None
             symbolic_shape_resamples = None
             symbolic_shape_multifield_resamples = None
+            n_real_glimpses_resamples = None
 
         # print("To count", to_count)
         # Generate one-hot encoding of shape identity for each glimpse
@@ -1027,9 +1056,11 @@ class DatasetGenerator:
                         }
         if shape_coords_multifield is not None:
             example_dict['symbolic_shape_multifield'] = shape_coords_multifield
+        example_dict['n_real_glimpses'] = gl_n_base
         if xy_coords_resamples is not None:
             example_dict['xy_coords_resamples'] = xy_coords_resamples
             example_dict['symbolic_shape_resamples'] = symbolic_shape_resamples
+            example_dict['n_real_glimpses_resamples'] = n_real_glimpses_resamples
             if symbolic_shape_multifield_resamples is not None:
                 example_dict['symbolic_shape_multifield_resamples'] = symbolic_shape_multifield_resamples
         if scene_spec is not None:
@@ -1315,6 +1346,11 @@ class DatasetGenerator:
         )
         if 'k_unique' in df.columns:
             ds['k_unique'] = (["image"], np.stack(df['k_unique'].to_numpy()))
+        if 'n_real_glimpses' in df.columns:
+            # --timesteps=variable: the real (pre-padding) glimpse count per image, so trainers.py
+            # can read the map out at the true stopping point instead of always the last step
+            # (which --timesteps=fixed leaves equal to n_glimpses-1 for every image, a no-op there).
+            ds['n_real_glimpses'] = (["image"], np.stack(df['n_real_glimpses'].to_numpy()).astype(np.int64))
         if 'symbolic_shape_multifield' in df.columns:
             # New 'field' dim (not a reuse of 'character') -- multi-field evidence is
             # (n_fields, n_shapes) per glimpse, flattened to n_fields*n_shapes by
@@ -1347,6 +1383,9 @@ class DatasetGenerator:
                 ds['symbolic_shape_multifield_resamples'] = (
                     ["image", "resample", "glimpse", "field", "character"], mfr
                 )
+            if 'n_real_glimpses_resamples' in df.columns:
+                nr = np.stack(df['n_real_glimpses_resamples'].to_numpy()).astype(np.int64)  # (image, resample)
+                ds['n_real_glimpses_resamples'] = (["image", "resample"], nr)
         return ds
 
     def _scale_glimpse_coords(self, coords_1x1):
@@ -1668,9 +1707,10 @@ def main():
              "are deliberately never fixated -- but only an exclusion set the MILP-based ideal "
              "observer (multifield_coverage.maximal_recoverable_sets) confirms is still recoverable "
              "from the peripheral evidence of the other objects' glimpses. The recoverability check "
-             "always uses its own multifield kernel geometry internally, independent of "
-             "--symbolic_target_format -- 'partial' can be combined with either 'flat' or "
-             "'multifield' evidence.")
+             "matches --symbolic_target_format: under 'multifield' it checks the dual (sparse + full "
+             "25-field) multi-field kernel; under 'flat' it checks the single pooled kernel "
+             "calculate_proximity actually uses (self._pooled_kernel_table) -- so exclusions are "
+             "never decided under a richer sense than the one the model actually receives.")
     parser.add_argument('--coverage_f_max', type=float, default=0.5,
         help="Only used when --coverage=partial. Upper bound on the fraction of a scene's objects "
              "that may be excluded (k_max = min(round(f_max * numerosity), numerosity - 1)); the "

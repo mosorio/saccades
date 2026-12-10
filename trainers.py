@@ -223,6 +223,7 @@ class Trainer():
                 if decay_start_frac is None:
                     decay_start_frac = 0.85
                 decay_start_epoch = max(warmup_epochs, round(decay_start_frac * total_epochs))
+                decay_floor = getattr(config, 'lr_decay_floor', 0.0)
 
                 def lr_lambda(epoch):
                     if epoch < warmup_epochs:
@@ -230,7 +231,8 @@ class Trainer():
                     if epoch < decay_start_epoch:
                         return 1.0
                     progress = (epoch - decay_start_epoch) / max(1, total_epochs - decay_start_epoch)
-                    return 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+                    cosine = 0.5 * (1 + math.cos(math.pi * min(progress, 1.0)))
+                    return decay_floor + (1.0 - decay_floor) * cosine
 
                 return LambdaLR(optimizer, lr_lambda)
             return StepLR(optimizer, step_size=config.n_epochs/20, gamma=0.7)
@@ -719,8 +721,7 @@ class Trainer():
         as _presence_map_loss_and_f1's own preds: presence by threshold (logit>0), value by
         argmax over value_logits only when present. Needed because presence_logit (BCE-trained)
         and value_logits (CE-trained, relative to each other only) are never on a comparable
-        scale, so a single argmax across all channels together (what compute_map_metrics does)
-        is not a valid way to decide this head's predictions."""
+        scale, so a single argmax across all channels together is not a valid way to decide this head's predictions."""
         with torch.no_grad():
             presence_logit = map_logits[:, 0, :]
             value_logits = map_logits[:, 1:, :]
@@ -1499,26 +1500,41 @@ class Trainer():
             (ind, input, target, num_dist, all_loc, shape_label, pass_count, *extra) = batch
             input = input.to(device)
             all_loc = all_loc.to(device)
+            n_real_glimpses = extra[-1].to(device) if extra else None
 
             # forward all glimpses, use last-step outputs (as before)
             hidden = self.model.initHidden(input.shape[0]).to(device)
             n_glimpses = input.shape[1]
-            last_pred_num   = None                                            
-            last_map_logits = None                                            
+            last_pred_num   = None
+            last_map_logits = None
+            # --timesteps=variable pads every sequence to n_glimpses by repeating the last real
+            # glimpse; a GRU doesn't freeze under a repeated input (its hidden state keeps
+            # evolving), so always reading out the final step is NOT equivalent to reading it at
+            # the real stopping point. real_idx is that real stopping point per example (clamped
+            # to valid range; equals n_glimpses-1 for every example under --timesteps=fixed, a
+            # no-op there). map_at_real_idx captures each example's own map logits the moment its
+            # own loop index reaches real_idx, rather than whatever the last iteration leaves.
+            if n_real_glimpses is not None:
+                real_idx = (n_real_glimpses.clamp(min=1, max=n_glimpses) - 1)
+            else:
+                real_idx = torch.full((input.shape[0],), n_glimpses - 1, device=device, dtype=torch.long)
+            map_at_real_idx = None
 
             for t in range(n_glimpses):
                 pred_num, pred_shape, map, hidden, _, _, _= self.model(input[:, t, :], hidden)
                 # print('last_pred_num:', pred_num)
                 # print('last_map_logits:', map)
-                last_pred_num   = pred_num                                    
-                last_map_logits = map                                 
+                last_pred_num   = pred_num
+                last_map_logits = map
+                is_real_step = (real_idx == t).view(-1, *([1] * (map.dim() - 1)))
+                map_at_real_idx = map.clone() if map_at_real_idx is None else torch.where(is_real_step, map, map_at_real_idx)
 
                 shape_loss = 0
                 if config.learn_shape:
                     shape_loss_mse = criterion_mse(pred_shape, shape_label[:, t, :])#*10
                     # shape_loss_ce = criterion(pred_shape, shape_label[:, t, :])
                     shape_loss += shape_loss_mse #+ shape_loss_ce
-                
+            last_map_logits = map_at_real_idx
 
             if counting or map_only:
                 # count_targets = target.to(device)  # (B, C) ints in 0..K, from loader
@@ -1923,26 +1939,50 @@ class Trainer():
             locations = locations.to(config.device)
             if isinstance(shape_label, torch.Tensor):
                 shape_label = shape_label.to(config.device)
+            n_real_glimpses = extra[-1].to(config.device) if extra else None
+
+            n_glimpses = input.shape[1]
+            # --timesteps=variable pads every sequence to n_glimpses by repeating the last real
+            # glimpse. is_real marks which positions are real (True) vs. repeated padding (False),
+            # built BEFORE any shuffle below from the real, pre-shuffle order (padding is always
+            # appended at the end at generation time), then permuted by the SAME perm as input/
+            # shape_label so it keeps tracking the real glimpses wherever shuffling moves them.
+            if n_real_glimpses is not None:
+                is_real = torch.arange(n_glimpses, device=config.device).unsqueeze(0) < n_real_glimpses.clamp(min=1, max=n_glimpses).unsqueeze(1)
+            else:
+                is_real = torch.ones(input.shape[0], n_glimpses, dtype=torch.bool, device=config.device)
 
             if self.shuffle:
                 # Shuffle glimpse order on each batch
                 seq_len = input.shape[1]
                 perm = torch.randperm(seq_len, device=input.device)
                 input = input[:, perm, :]
-                shape_label = shape_label[:, perm, :] # need to  shuffle the shape label to match 
+                shape_label = shape_label[:, perm, :] # need to  shuffle the shape label to match
+                is_real = is_real[:, perm]
+
+            # The real stopping point after any shuffle: the LAST (in whatever order the model
+            # now sees) position that's a real glimpse, not padding -- by then all real evidence
+            # has been seen regardless of where padding fell. A GRU doesn't freeze under a
+            # repeated input (its hidden state keeps evolving), so reading out the final loop step
+            # unconditionally is NOT equivalent to this (equals it only under --timesteps=fixed,
+            # where every position is real and this is a no-op).
+            real_idx = (is_real.long() * torch.arange(n_glimpses, device=config.device).unsqueeze(0)).amax(dim=1)
+            map_at_real_idx = None
 
             input_dim = input.shape[0]
             self.model.zero_grad()
             hidden = self.model.initHidden(input_dim).to(config.device)
-            last_pred_num   = None                                           
-            last_map_logits = None                                           
+            last_pred_num   = None
+            last_map_logits = None
 
-            n_glimpses = input.shape[1]
             for t in range(n_glimpses):
                 pred_num, pred_shape, map, hidden, _, _, _= self.model(input[:, t, :], hidden) # pred_num has shape (B, n_shapes, K+1) (logits).
-                last_pred_num   = pred_num                                  
-                last_map_logits = map 
-                
+                last_pred_num   = pred_num
+                last_map_logits = map
+                is_real_step = (real_idx == t).view(-1, *([1] * (map.dim() - 1)))
+                map_at_real_idx = map.clone() if map_at_real_idx is None else torch.where(is_real_step, map, map_at_real_idx)
+            last_map_logits = map_at_real_idx
+
             if counting or map_only:
                 # --- MAP loss: BCE on per-shape maps [B,S,M] --- (shared by 'counting' and 'map' heads)
                 (map_loss, map_f1, per_shape_loss, per_shape_map_acc, per_shape_map_strict_acc, per_shape_precision,
