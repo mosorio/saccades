@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from scipy.stats import special_ortho_group, multivariate_normal
 from prettytable import PrettyTable
-from modules import RNN, GRU, LSTM, ConvNet, MultRNN, MultiplicativeLayer, SparseLinear
+from modules import RNN, GRU, GRUPostNorm, LSTM, ConvNet, MultRNN, MultiplicativeLayer, SparseLinear
 import ventral_models as vmod
 from skimage.transform import warp_polar, rotate
 import multifield_coverage
@@ -334,7 +334,10 @@ class PresenceMapHead(nn.Module):
     plus per-slot, per-shape value logits (channels 1..n_classes-1) -- predicted by two separate
     linear projections, trained with separate losses (BCE for presence, CE for value masked to
     present slots) in trainers.py's _presence_map_loss_and_f1, rather than MapHead's single joint
-    (n_classes)-way softmax per slot.
+    (n_classes)-way softmax per slot. Value logits are additively shifted by a learned,
+    zero-initialized per-(value, slot) gain scaled by the raw presence logit (presence_gain),
+    coupling the two instead of leaving them fully independent -- matching the reference
+    architecture's map_parts (presence and value are never predicted in total isolation there).
 
     Output shape matches MapHead's [B, n_classes, n_slots] exactly, so the surrounding model code
     (forward()'s map_/penult construction, trainers.py's call-site unpacking) doesn't need to
@@ -348,11 +351,13 @@ class PresenceMapHead(nn.Module):
         n_real = n_classes - 1
         self.presence_gen = nn.Linear(hidden_dim, n_slots)
         self.value_gen = nn.Linear(hidden_dim, n_real * n_slots)
+        self.presence_gain = nn.Parameter(torch.zeros(n_real, n_slots))
 
     def forward(self, h):
         B = h.size(0)
         presence = self.presence_gen(h).view(B, 1, self.n_slots)
         value = self.value_gen(h).view(B, self.n_classes - 1, self.n_slots)
+        value = value + self.presence_gain[None] * presence
         return torch.cat((presence, value), dim=1)
 
 
@@ -571,8 +576,8 @@ class RNNClassifier2stream(nn.Module):
         if self.map_head_type not in ('joint', 'presence'):
             raise ValueError(f"map_head_type must be 'joint' or 'presence', got {self.map_head_type!r}")
         self.rnn_type = kwargs.get('rnn_type', 'vanilla')
-        if self.rnn_type not in ('vanilla', 'gru', 'lstm'):
-            raise ValueError(f"rnn_type must be one of 'vanilla', 'gru', 'lstm', got {self.rnn_type!r}")
+        if self.rnn_type not in ('vanilla', 'gru', 'gru_postnorm', 'lstm'):
+            raise ValueError(f"rnn_type must be one of 'vanilla', 'gru', 'gru_postnorm', 'lstm', got {self.rnn_type!r}")
         self.use_layernorm = kwargs.get('use_layernorm', False)
         self.small_model_encoder = kwargs.get('small_model_encoder', False)
         self.xy_preencode_size = kwargs.get('xy_preencode_size', 64)
@@ -651,6 +656,8 @@ class RNNClassifier2stream(nn.Module):
 
         if self.rnn_type == 'gru':
             self.rnn = GRU(embedding_size, hidden_size, hidden_size, self.act, use_layernorm=self.use_layernorm)
+        elif self.rnn_type == 'gru_postnorm':
+            self.rnn = GRUPostNorm(embedding_size, hidden_size, hidden_size, self.act, use_layernorm=self.use_layernorm)
         elif self.rnn_type == 'lstm':
             self.rnn = LSTM(embedding_size, hidden_size, hidden_size, self.act, use_layernorm=self.use_layernorm)
         else:

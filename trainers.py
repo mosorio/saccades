@@ -612,12 +612,14 @@ class Trainer():
         map_targets: [B, C, M] -- same one-hot-over-(absence + shapes) convention loaders.py already
                      produces for _map_loss_bce_ce_and_f1 (channel 0 = 1 if the slot is absent).
 
-        Presence is trained with its own BCE (against the existing absence target, sign-flipped to a
-        presence target, weighted by self.presence_pos_weight to counter absence dominating most
-        slots -- same correction the joint head gets from class_weights_type=dataset_based, derived
-        from the same frequencies); value is trained with CE over the real shape classes, masked to
-        slots the target says are actually present (a wrong shape guess on a correctly-absent slot
-        isn't penalized).
+        Loss is a direct port of the reference's presence_map_loss (dorsal/train.py): per slot,
+        BCE(presence) + CE(value, masked to present slots) -- summed, NOT separately weighted or
+        separately normalized -- then scaled by a single per-slot weight looked up by the slot's
+        TRUE class (self.dataset_ce_weights, the same class-weight vector the joint head already
+        uses under class_weights_type=dataset_based), then averaged over every slot (present or
+        not). This replaced an earlier, independently-designed loss (separate bce_weight/ce_weight,
+        a presence-only pos_weight, and CE normalized over present slots only) that double-corrected
+        for class imbalance relative to the reference's single by-true-class weight.
 
         Predictions for metrics: presence is thresholded at p>0.5 (presence_logit>0), but the shape
         channels are decided by argmax over value_logits, NOT independently sigmoid-thresholded --
@@ -632,23 +634,20 @@ class Trainer():
 
         presence_logit = map_logits[:, 0, :]                        # [B, M], high = present
         value_logits = map_logits[:, 1:, :]                         # [B, C-1, M]
-        absence_target = map_targets[:, 0, :].float()               # [B, M], 1 = absent
-        presence_target = 1.0 - absence_target                      # [B, M], 1 = present
+        true_class = map_targets.argmax(dim=1)                      # [B, M], 0 = absent, 1..C-1 = shape
+        presence_target = (true_class != 0).float()                 # [B, M], 1 = present
 
-        presence_pos_weight = torch.as_tensor(self.presence_pos_weight, device=presence_logit.device)
-        presence_bce = F.binary_cross_entropy_with_logits(
-            presence_logit, presence_target, pos_weight=presence_pos_weight
-        )
-
-        value_target_idx = map_targets[:, 1:, :].argmax(dim=1)      # [B, M], shape class per slot
-        value_ce_per_elem = F.cross_entropy(
+        presence_bce = F.binary_cross_entropy_with_logits(presence_logit, presence_target, reduction='none')
+        value_ce = F.cross_entropy(
             value_logits.permute(0, 2, 1).reshape(B * M, C - 1),
-            value_target_idx.reshape(B * M),
+            (true_class - 1).clamp(min=0).reshape(B * M),
             reduction='none',
-        ).view(B, M)
-        value_ce = (value_ce_per_elem * presence_target).sum() / presence_target.sum().clamp_min(1e-8)
+        ).view(B, M) * presence_target
 
-        total_loss = self.bce_weight * presence_bce + self.ce_weight * value_ce
+        per_slot_loss = presence_bce + value_ce
+        if self.dataset_ce_weights is not None:
+            per_slot_loss = per_slot_loss * self.dataset_ce_weights.to(map_logits.device)[true_class]
+        total_loss = per_slot_loss.mean()
 
         # Reassemble a MapHead-equivalent logits tensor (channel 0 = absence polarity) so per_elem's
         # diagnostic (not the training loss) BCE breakdown below stays comparable across head types.

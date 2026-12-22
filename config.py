@@ -191,11 +191,12 @@ def get_config():
              'datasets/dataset_generator.py built the file. See that file\'s own --timesteps '
              'for the actual behavior.')
     parser.add_argument('--coverage_resamples', type=int, default=1,
-        help='Only used when --coverage=partial. Dataset-generation-time flag, but also '
-             'consumed at train time by loaders.py: when >1, randomly picks one of the '
-             'precomputed resample variants per example on every access instead of always using '
-             'the same one -- see dataset_generator.py\'s own --coverage_resamples for how '
-             'they were generated.')
+        help='Only used when --coverage=partial. Dataset-generation-time flag (n_sets, the '
+             'precomputed exclusion-set pool size), but also consumed at train time by '
+             'loaders.py\'s CoveragePoolTensorDataset: picks one set per access (random at '
+             'train, fixed at eval) and draws a fresh glimpse order and --timesteps=variable '
+             'length every single access -- see dataset_generator.py\'s own --coverage_resamples '
+             'for how the pool was generated.')
     parser.add_argument('--trim_what_input', action='store_true', default=False,
         help='Only used by RNNClassifier2stream with --small_model_encoder. Trims the "what" '
              'content vector fed to the joint encoder down to just the real shape classes '
@@ -235,9 +236,12 @@ def get_config():
              "'layernorm' applies per-example LayerNorm (corrects per-dimension mean/std shifts, not just scale).")
     parser.add_argument('--what_divisive_sigma', type=float, default=1.0, help='Semi-saturation constant for --what_divisive_norm.')
     parser.add_argument('--what_divisive_eps', type=float, default=1e-6, help='Numerical floor for --what_divisive_norm.')
-    parser.add_argument('--rnn_type', type=str, default='vanilla', choices=['vanilla', 'gru', 'lstm'],
+    parser.add_argument('--rnn_type', type=str, default='vanilla', choices=['vanilla', 'gru', 'gru_postnorm', 'lstm'],
         help="Recurrent cell used by RNNClassifier2stream. 'vanilla' matches the original Elman-RNN behavior; "
-             "'gru'/'lstm' use nn.GRUCell/nn.LSTMCell instead (see modules.py).")
+             "'gru'/'lstm' use nn.GRUCell/nn.LSTMCell instead (see modules.py). 'gru_postnorm' is the same "
+             "GRUCell but --use_layernorm only normalizes the exposed output, not the hidden state fed back "
+             "into the next step's recurrence -- matching the reference architecture's LayerNorm placement "
+             "(applied after the whole recurrence, not inside it) instead of 'gru's every-step normalization.")
     parser.add_argument('--use_layernorm', action='store_true', default=False,
         help='Apply LayerNorm to the hidden state each timestep (only affects rnn_type=gru or lstm).')
     parser.add_argument('--small_model_encoder', action='store_true', default=False,

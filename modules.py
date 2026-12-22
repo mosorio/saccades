@@ -176,6 +176,36 @@ class GRU(nn.Module):
         return torch.zeros(batch_size, self.hidden_size)
 
 
+class GRUPostNorm(nn.Module):
+    """GRU-based recurrent cell, same per-timestep interface as GRU (forward(data, last_hidden) ->
+    (output, hidden)), but normalizes only the exposed output -- the hidden state fed back into the
+    next step's recurrence stays raw. GRU normalizes the hidden state every step and feeds that
+    normalized value back in, a different recurrence from the reference architecture
+    (simpleRNN_modules.py's LayerNormRNNWrapper), which runs nn.GRU's own internal multi-step
+    recurrence entirely on raw hidden states and only applies LayerNorm to the output/final hidden
+    state afterward, for whatever reads them. Since forward() here is still called once per
+    timestep (unlike the reference's one call over the whole sequence), this reproduces the same
+    behavior by keeping the two values this class returns independent: callers already treat
+    `output` and `hidden` as separate (models.py's `x, hidden = self.rnn(x, hidden)`), so returning
+    the raw value as `hidden` and the normalized value as `output` requires no caller changes."""
+    def __init__(self, data_size, hidden_size, output_size, act=None, use_layernorm=False):
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.cell = nn.GRUCell(data_size, hidden_size)
+        for name, param in self.cell.named_parameters():
+            if 'weight_hh' in name:
+                nn.init.orthogonal_(param)
+        self.norm = nn.LayerNorm(hidden_size) if use_layernorm else None
+
+    def forward(self, data, last_hidden):
+        hidden = self.cell(data, last_hidden)
+        output = self.norm(hidden) if self.norm is not None else hidden
+        return output, hidden
+
+    def initHidden(self, batch_size):
+        return torch.zeros(batch_size, self.hidden_size)
+
+
 class LSTM(nn.Module):
     """LSTM-based recurrent cell, drop-in alternative to RNN/GRU with the same
     per-timestep interface: forward(data, last_hidden) -> (output, hidden).
