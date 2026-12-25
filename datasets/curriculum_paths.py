@@ -40,12 +40,12 @@ def build_curriculum_filename(*, curriculum, dataset_split, test_condition, acti
                                noise_level, shapes, distinctiveness, challenge, grid, policy,
                                luminances, transform, n_glimpses, size, trunc='', logscale='',
                                revisit='', multifield='', coverage='', variable_t='', coverage_resamples='',
-                               dirname=CURRICULUM_DIRNAME):
+                               grid_geometry='', dirname=CURRICULUM_DIRNAME):
     """Reproduce dataset_generator.py's curriculum-mode filename, exactly."""
     cond_suffix = f'-{test_condition}' if test_condition else ''
     split_suffix = f'_curr-{curriculum}_split-{dataset_split}{cond_suffix}'
     num_label = f'nvals-{"-".join(str(v) for v in active_n_total_values)}'
     return (
-        f'{dirname}/{num_label}_nl-{noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}_{shapes}{distinctiveness}'
+        f'{dirname}/{num_label}_nl-{noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}{grid_geometry}_{shapes}{distinctiveness}'
         f'{challenge}{split_suffix}_grid{grid}_policy-{policy}_lum{luminances}_{transform}{n_glimpses}{size}'
     )

@@ -45,11 +45,15 @@ timesteps="${14:-fixed}"      # fixed (default, legacy) or variable (per-scene T
                                # realistic-regime rho formula, padded to n_glimpses by repeating
                                # the last real glimpse -- see dataset_generator.py).
 timesteps_rho_min="${15:-1.0}"  # only used when timesteps=variable.
-coverage_resamples="${16:-1}"   # only used when coverage=partial. 1 (default, legacy): one fixed
-                                 # glimpse sequence baked into the dataset forever. >1: precompute
-                                 # that many independent redraws (same scene, different exclusion
-                                 # set/glimpse order), stored as a new 'resample' dim that
-                                 # loaders.py then picks from at random on every access.
+coverage_resamples="${16:-1}"   # only used when coverage=partial. n_sets: how many independently
+                                 # drawn recoverable exclusion sets to precompute per scene
+                                 # (matching the reference's own pool size, e.g. 3). Glimpse order
+                                 # and --timesteps=variable length are NOT precomputed at all --
+                                 # loaders.py's CoveragePoolTensorDataset draws those fresh on
+                                 # every single access (every epoch).
+grid_geometry="${17:-linspace}"  # linspace (default) or pixel_block (tighter edge margin, wider
+                                  # spacing, transposed row/col order -- see dataset_generator.py).
+where_xy_granularity="${18:-8}"  # only used when grid_geometry=pixel_block.
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -67,6 +71,8 @@ echo "coverage_tol=$coverage_tol"
 echo "timesteps=$timesteps"
 echo "timesteps_rho_min=$timesteps_rho_min"
 echo "coverage_resamples=$coverage_resamples"
+echo "grid_geometry=$grid_geometry"
+echo "where_xy_granularity=$where_xy_granularity"
 
 radius_flag=""
 if [ -n "$what_symbolic_radius" ]; then
@@ -87,18 +93,22 @@ coverage_tol_flag="--coverage_tol=$coverage_tol"
 timesteps_flag="--timesteps=$timesteps"
 timesteps_rho_min_flag="--timesteps_rho_min=$timesteps_rho_min"
 coverage_resamples_flag="--coverage_resamples=$coverage_resamples"
+grid_geometry_flag=""
+if [ "$grid_geometry" = "pixel_block" ]; then
+  grid_geometry_flag="--grid_geometry=pixel_block --where_xy_granularity=$where_xy_granularity"
+fi
 
 # Train split
-python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=train --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$train_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag
+python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=train --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$train_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag $grid_geometry_flag
 
 # Test: trained combos x in-range N ("validation")
-python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=seen_combo_inrange_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag
+python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=seen_combo_inrange_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag $grid_geometry_flag
 
 # Test: heldout combos x in-range N
-python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=ood_combo_inrange_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag
+python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=ood_combo_inrange_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag $grid_geometry_flag
 
 # Test: heldout combos x OOD N
-python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=ood_combo_ood_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag
+python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=ood_combo_ood_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag $grid_geometry_flag
 
 # Test: trained combos x OOD N
-python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=seen_combo_ood_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag
+python3 datasets/dataset_generator.py --curriculum=$curriculum --dataset_split=test --test_condition=seen_combo_ood_n --task_type=$task --shapes BCDEFGHJ --train_n_total_values 3 4 5 6 7 8 9 --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 --curriculum_train_ratio=0.5 --seed=$seed --curriculum_seed=$seed --size=$test_size --noise_level=$noise_level --solarize --n_shapes=25 --grid=6 --n_glimpses=22 --polar --scaling=log --luminances 0.1 0.4 0.7 $radius_flag $logscale_flag $revisit_flag $target_format_flag $coverage_flag $coverage_f_max_flag $coverage_tol_flag $timesteps_flag $timesteps_rho_min_flag $coverage_resamples_flag $grid_geometry_flag

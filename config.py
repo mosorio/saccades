@@ -67,11 +67,12 @@ def get_base_name(config):
     timesteps_tag = '_varT' if getattr(config, 'timesteps', 'fixed') == 'variable' else ''
     coverage_resamples = getattr(config, 'coverage_resamples', 1)
     resamp_tag = f'_covresamp{coverage_resamples}' if coverage == 'partial' and coverage_resamples > 1 else ''
+    grid_tag = '_pixelgrid' if getattr(config, 'grid_geometry', 'linspace') == 'pixel_block' else ''
 
     # model_desc = f'{model_type}{detach}{act}{pretrain}_hsize-{config.h_size}_input-{train_on}{kernel}_{config.shape_input}'
     model_desc = f'{model_type}{detach}{pretrain}_hsize-{config.h_size}_input-{train_on}_{config.shape_input}{rnn_tag}{wdn_tag}{sme_tag}{mht_tag}'
     # data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_grid{config.grid}_policy-{policy}_trainshapes-{shapes}{same}_{challenge}_{transform}{n_glimpses}{train_size}'
-    data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_policy-{policy}_trainshapes-{shapes}{shape_distinctiveness}_{challenge}{curriculum_tag}_{transform}{n_glimpses}{misalign}{revisit_tag}{stf_tag}{cov_tag}{timesteps_tag}{resamp_tag}{train_size}'
+    data_desc = f'num{min_num}-{max_num}_nl-{noise_level}_policy-{policy}_trainshapes-{shapes}{shape_distinctiveness}_{challenge}{curriculum_tag}_{transform}{n_glimpses}{misalign}{revisit_tag}{stf_tag}{cov_tag}{timesteps_tag}{resamp_tag}{grid_tag}{train_size}'
     # train_desc = f'loss-{use_loss}_niters-{n_iters}_{n_epochs}eps'
     withshape = '+shape' if config.learn_shape else ''
     lr_tag = '-flatlr' if getattr(config, 'lr_schedule', 'step') == 'flat' else ''
@@ -197,6 +198,12 @@ def get_config():
              'train, fixed at eval) and draws a fresh glimpse order and --timesteps=variable '
              'length every single access -- see dataset_generator.py\'s own --coverage_resamples '
              'for how the pool was generated.')
+    parser.add_argument('--grid_geometry', type=str, default='linspace', choices=['linspace', 'pixel_block'],
+        help='Dataset-generation-time flag, also consumed at train time by loaders.py to reconstruct '
+             'the dataset filename and (for --coverage=partial) build the live-evidence slot grid the '
+             'same way the dataset was generated. See dataset_generator.py\'s own --grid_geometry.')
+    parser.add_argument('--where_xy_granularity', type=int, default=8,
+        help='Only used when --grid_geometry=pixel_block.')
     parser.add_argument('--trim_what_input', action='store_true', default=False,
         help='Only used by RNNClassifier2stream with --small_model_encoder. Trims the "what" '
              'content vector fed to the joint encoder down to just the real shape classes '

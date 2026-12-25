@@ -72,8 +72,9 @@ coverage_f_max="${30:-0.5}"  # MUST match make_curriculum_datasets.sh's value wh
 timesteps="${31:-fixed}"     # MUST match make_curriculum_datasets.sh's value -- it IS part of the
                               # dataset filename (_varT). fixed (default) or variable.
 coverage_resamples="${32:-1}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of the
-                                # dataset filename (_covresampN) and also consumed at train time:
-                                # >1 picks a random precomputed resample per access (loaders.py).
+                                # dataset filename (_covresampN): n_sets, the precomputed exclusion-
+                                # set pool size. Glimpse order/variable-T length are drawn fresh
+                                # every access at train time regardless (CoveragePoolTensorDataset).
 grad_clip_norm="${33:-2.0}"  # gradient-clipping max norm. config.py itself defaults to 2.0.
 lr_decay_start_frac="${34:-}"  # only used when lr_schedule=cosine_warmup. Fraction of n_epochs at which
                                 # the cosine taper starts (epochs before it: flat at the full warmed-up
@@ -86,6 +87,9 @@ lr_decay_floor="${35:-0.0}"  # only used when lr_schedule=cosine_warmup. Minimum
                               # way to 0, which also silently zeroes AdamW's weight decay for the rest of
                               # training (its step scales with the current LR). Pass 0.1 to match the
                               # reference's own floor.
+grid_geometry="${36:-linspace}"  # MUST match make_curriculum_datasets.sh's value -- it IS part of the
+                                  # dataset filename (_pixelgrid). linspace (default) or pixel_block.
+where_xy_granularity="${37:-8}"  # only used when grid_geometry=pixel_block.
 
 echo "curriculum=$curriculum"
 echo "task=$task"
@@ -121,6 +125,8 @@ echo "coverage_resamples=$coverage_resamples"
 echo "grad_clip_norm=$grad_clip_norm"
 echo "lr_decay_start_frac=$lr_decay_start_frac"
 echo "lr_decay_floor=$lr_decay_floor"
+echo "grid_geometry=$grid_geometry"
+echo "where_xy_granularity=$where_xy_granularity"
 
 layernorm_flag=""
 if [ "$use_layernorm" = "1" ]; then
@@ -137,6 +143,10 @@ fi
 lr_decay_start_frac_flag=""
 if [ -n "$lr_decay_start_frac" ]; then
   lr_decay_start_frac_flag="--lr_decay_start_frac=$lr_decay_start_frac"
+fi
+grid_geometry_flag=""
+if [ "$grid_geometry" = "pixel_block" ]; then
+  grid_geometry_flag="--grid_geometry=pixel_block --where_xy_granularity=$where_xy_granularity"
 fi
 joint_flag=""
 if [ -n "$joint_hidden_size" ]; then
@@ -185,4 +195,4 @@ python3 main.py \
   --train_n_total_values 3 4 5 6 7 8 9 \
   --test_n_total_values 3 4 5 6 7 8 9 10 11 12 13 14 15 16 \
   --min_num=3 --max_num=9 --map_head_type="$map_head_type" \
-  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" --lr_decay_floor="$lr_decay_floor" $lr_decay_start_frac_flag $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $dry_run_flag
+  --n_epochs="$n_epochs" --seed="$seed" --wd="$wd" --batch_size="$batch_size" --grad_clip_norm="$grad_clip_norm" --lr_decay_floor="$lr_decay_floor" $lr_decay_start_frac_flag $logscale_flag $radius_flag $revisit_flag $shuffle_flag $trim_what_flag $target_format_flag $coverage_flag $coverage_f_max_flag $timesteps_flag $coverage_resamples_flag $grid_geometry_flag $dry_run_flag

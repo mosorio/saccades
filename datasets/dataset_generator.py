@@ -209,7 +209,13 @@ class DatasetGenerator:
         # global GRID, GRID_SIZE, CENTROID_ARRAY, POSSIBLE_CENTROIDS
         # global PIXEL_HEIGHT, PIXEL_WIDTH, MAP_SCALE_PIXEL
 
-        if conf.grid == 3:
+        if getattr(conf, 'grid_geometry', 'linspace') == 'pixel_block':
+            # Slot centers as pixel-block midpoints instead of an even linspace: tighter edge
+            # margin, slightly wider spacing.
+            g = getattr(conf, 'where_xy_granularity', 8)
+            denom = conf.grid * g - 1
+            self.grid = (np.arange(conf.grid) * g + (g - 1) / 2) / denom
+        elif conf.grid == 3:
             self.grid = [0.2, 0.5, 0.8]
         elif conf.grid == 9:
             self.grid = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
@@ -232,7 +238,12 @@ class DatasetGenerator:
         self.image_height = self.pixel_height + self.border
         self.image_width = self.pixel_width + self.border
         self.pixel_topleft = [(x, y) for (x, y) in product(self.pixel_X, self.pixel_Y)]
-        self.possible_centroids = [(x, y) for (x, y) in product(self.grid, self.grid)]
+        if getattr(conf, 'grid_geometry', 'linspace') == 'pixel_block':
+            # row/col from slot index: col = i % side (fast), row = i // side (slow).
+            side = len(self.grid)
+            self.possible_centroids = [(self.grid[i % side], self.grid[i // side]) for i in range(side * side)]
+        else:
+            self.possible_centroids = [(x, y) for (x, y) in product(self.grid, self.grid)]
         self.centroid_array = np.array(self.possible_centroids)
         # POSSIBLE_CENTROIDS = POSSIBLE_CENTROIDS.copy()
         # if conf.distract_corner:
@@ -934,42 +945,21 @@ class DatasetGenerator:
             item_slots = item_coords = None
             shape_coords_multifield = None
 
-        # --coverage=partial: a precomputed pool of n_sets independently-drawn recoverable
-        # exclusion sets, plus every real object's own (jittered) glimpse evidence computed once
-        # -- not a few fully-baked fixation sequences. A glimpse's evidence depends on WHERE it
-        # looks, not WHEN in the sequence, so loaders.py's on-the-fly sampler can draw a fresh
-        # exclusion-set choice, order and --timesteps=variable length every single access (every
-        # epoch) by indexing this table, with no evidence recomputation needed -- matching the
-        # reference's own per-epoch fixation redraw instead of cycling a handful of fixed options.
+        # --coverage=partial: a precomputed pool of n_sets independently-drawn MAXIMAL recoverable
+        # exclusion sets, plus every real object's own TRUE (noiseless) grid slot -- not a few
+        # fully-baked fixation sequences, and not even a precomputed noisy glimpse. loaders.py's
+        # CoveragePoolTensorDataset draws a fresh exclusion-set choice, order and --timesteps=
+        # variable length, AND fresh gaze jitter + glimpse evidence independently for every single
+        # glimpse (including repeat visits to the same object) on every access -- matching the
+        # reference's own per-glimpse jitter redraw (dorsal/glimpse.py's jitter_gaze), not just a
+        # per-object noisy sample reused on repeats.
         n_sets = getattr(config, 'coverage_resamples', 1) if getattr(config, 'coverage', 'full') == 'partial' else 0
         if n_sets > 0:
-            if item_slots is None:
-                item_slots = np.array([i for i in range(len(self.possible_centroids)) if (i in to_count or i in distractors)])
-                item_coords = np.array([self.possible_centroids[i] for i in item_slots])
             coverage_pool_mask = self._draw_coverage_pool(to_count, distractors, shape_map, config, n_sets)
-            nl = 0.1 * noise_level
-            per_object_xy = np.zeros((len(to_count), 2), dtype=np.float32)
-            for i, obj in enumerate(to_count):
-                ox, oy = self.possible_centroids[obj]
-                while True:
-                    noise_x, noise_y = np.random.multivariate_normal([0, 0], [[nl**2, 0], [0, nl**2]], 1)[0]
-                    coordx, coordy = noise_x + ox, noise_y + oy
-                    if 0 <= coordx <= 1 and 0 <= coordy <= 1:
-                        break
-                per_object_xy[i] = (coordx, coordy)
-            # calculate_proximity hardcodes its output to (self.n_glimpses, n_shapes) regardless
-            # of input length (unlike calculate_proximity_multifield, which matches it exactly) --
-            # slice to the real per-object count before using.
-            per_object_evidence = self.calculate_proximity(per_object_xy, item_coords, item_slots, shape_map)[:len(to_count)]
-            per_object_evidence_multifield = (
-                self.calculate_proximity_multifield(per_object_xy, item_coords, item_slots, shape_map)
-                if getattr(config, 'symbolic_target_format', 'flat') == 'multifield' else None
-            )
+            coverage_pool_object_slot = np.array(to_count, dtype=np.int64)
         else:
             coverage_pool_mask = None
-            per_object_xy = None
-            per_object_evidence = None
-            per_object_evidence_multifield = None
+            coverage_pool_object_slot = None
 
         # print("To count", to_count)
         # Generate one-hot encoding of shape identity for each glimpse
@@ -1115,21 +1105,14 @@ class DatasetGenerator:
             # n_glimpses) purely for uniform array storage; coverage_pool_n_real marks the valid
             # prefix loaders.py actually uses.
             max_n = self.n_glimpses
-            n_real = per_object_xy.shape[0]
-            pad_xy = np.zeros((max_n, 2), dtype=np.float32)
-            pad_xy[:n_real] = per_object_xy
-            pad_ev = np.zeros((max_n,) + per_object_evidence.shape[1:], dtype=per_object_evidence.dtype)
-            pad_ev[:n_real] = per_object_evidence
+            n_real = coverage_pool_object_slot.shape[0]
+            pad_slot = np.zeros((max_n,), dtype=np.int64)
+            pad_slot[:n_real] = coverage_pool_object_slot
             pad_mask = np.zeros((coverage_pool_mask.shape[0], max_n), dtype=bool)
             pad_mask[:, :n_real] = coverage_pool_mask
-            example_dict['coverage_pool_object_xy'] = pad_xy
-            example_dict['coverage_pool_object_evidence'] = pad_ev
+            example_dict['coverage_pool_object_slot'] = pad_slot
             example_dict['coverage_pool_mask'] = pad_mask
             example_dict['coverage_pool_n_real'] = n_real
-            if per_object_evidence_multifield is not None:
-                pad_mf = np.zeros((max_n,) + per_object_evidence_multifield.shape[1:], dtype=per_object_evidence_multifield.dtype)
-                pad_mf[:n_real] = per_object_evidence_multifield
-                example_dict['coverage_pool_object_evidence_multifield'] = pad_mf
         if scene_spec is not None:
             example_dict.update({
                 'k_unique': int(scene_spec['k_unique']),
@@ -1428,26 +1411,16 @@ class DatasetGenerator:
             ds['symbolic_shape_multifield'] = (["image", "glimpse", "field", "character"], mf)
             ds = ds.assign_coords(field=range(n_fields_))
         if 'coverage_pool_mask' in df.columns:
-            # --coverage=partial: n_sets independently-drawn recoverable exclusion sets (coverage_
-            # pool_mask) plus every real object's own glimpse evidence (coverage_pool_object_*),
-            # computed once per scene -- not a few fully-baked fixation sequences. loaders.py's
-            # on-the-fly sampler picks a set and draws fresh order/length from it on every access.
-            # 'object' dim padded to n_glimpses for uniform storage; coverage_pool_n_real marks the
-            # valid prefix. glimpse_coords_scaled-style scaling applied directly here (scene-
-            # independent transform, see _scale_glimpse_coords) rather than per-image downstream.
-            oxy = np.stack(df['coverage_pool_object_xy'].to_numpy())  # (image, object, 2)
-            ds['coverage_pool_object_xy'] = (["image", "object", "coordinate"], oxy)
-            ds['coverage_pool_object_xy_scaled'] = (
-                ["image", "object", "coordinate"], self._scale_glimpse_coords(oxy)
-            )
-            ds = ds.assign_coords(object=range(oxy.shape[1]))
-            ev = np.stack(df['coverage_pool_object_evidence'].to_numpy())  # (image, object, character)
-            ds['coverage_pool_object_evidence'] = (["image", "object", "character"], ev)
-            if 'coverage_pool_object_evidence_multifield' in df.columns:
-                n_fields_ = multifield_coverage.n_fields(self.multifield_cfg)
-                mf = np.stack(df['coverage_pool_object_evidence_multifield'].to_numpy())  # (image, object, n_fields*25)
-                mf = mf.reshape(mf.shape[0], mf.shape[1], n_fields_, 25)
-                ds['coverage_pool_object_evidence_multifield'] = (["image", "object", "field", "character"], mf)
+            # --coverage=partial: n_sets independently-drawn MAXIMAL recoverable exclusion sets
+            # (coverage_pool_mask) plus every real object's own TRUE (noiseless) grid slot
+            # (coverage_pool_object_slot) -- not a glimpse evidence table. loaders.py's
+            # CoveragePoolTensorDataset draws fresh exclusion/order/length AND fresh gaze jitter +
+            # evidence independently for every glimpse (including repeat visits) on every access,
+            # matching the reference's own per-glimpse jitter redraw. 'object' dim padded to
+            # n_glimpses for uniform storage; coverage_pool_n_real marks the valid prefix.
+            slot = np.stack(df['coverage_pool_object_slot'].to_numpy())  # (image, object)
+            ds['coverage_pool_object_slot'] = (["image", "object"], slot)
+            ds = ds.assign_coords(object=range(slot.shape[1]))
             mask = np.stack(df['coverage_pool_mask'].to_numpy())  # (image, set, object)
             ds['coverage_pool_mask'] = (["image", "set", "object"], mask)
             ds = ds.assign_coords(set=range(mask.shape[1]))
@@ -1735,6 +1708,12 @@ def main():
     parser.add_argument('--fixed_background', action='store_true', default=False)
     # --distinctive would replace --same
     parser.add_argument('--grid', type=int, default=6)
+    parser.add_argument('--grid_geometry', type=str, default='linspace', choices=['linspace', 'pixel_block'],
+        help="How slot centers are placed. 'linspace' (default): evenly spaced via np.linspace(0.1, 0.9, grid). "
+             "'pixel_block': pixel-block midpoints (see --where_xy_granularity) -- tighter edge margin, wider "
+             "spacing, transposed row/col order.")
+    parser.add_argument('--where_xy_granularity', type=int, default=8,
+        help="Only used when --grid_geometry=pixel_block. Pixel-block width per slot.")
     # parser.add_argument('--distract', action='store_true', default=False)
     # parser.add_argument('--distract_corner', action='store_true', default=False)
     # parser.add_argument('--random', action='store_true', default=False)
@@ -1900,6 +1879,7 @@ def main():
         if getattr(conf, 'coverage', 'full') == 'partial' and getattr(conf, 'coverage_resamples', 1) > 1
         else ''
     )
+    grid_geometry = '_pixelgrid' if getattr(conf, 'grid_geometry', 'linspace') == 'pixel_block' else ''
     conf.task_restrictions = get_task_restrictions(conf.task_type)
     default_n_total_values = (
         [int(v) for v in conf.n_total_values]
@@ -2057,12 +2037,13 @@ def main():
             coverage=coverage,
             variable_t=variable_t,
             coverage_resamples=coverage_resamples,
+            grid_geometry=grid_geometry,
             dirname=dirname,
         )
     else:
         split_suffix = f'_pair-{conf.pair_group}' if getattr(conf, "pair_split", False) else ''
         num_label = f'num{conf.min_num}-{conf.max_num}'
-        fname_gw = f'{dirname}/{num_label}_nl-{conf.noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}_{shapes}{distinctiveness}{challenge}{split_suffix}_grid{conf.grid}_policy-{policy}_lum{conf.luminances}_{transform}{n_glimpses}{conf.size}'
+        fname_gw = f'{dirname}/{num_label}_nl-{conf.noise_level}{trunc}{logscale}{revisit}{multifield}{coverage}{variable_t}{coverage_resamples}{grid_geometry}_{shapes}{distinctiveness}{challenge}{split_suffix}_grid{conf.grid}_policy-{policy}_lum{conf.luminances}_{transform}{n_glimpses}{conf.size}'
     if not os.path.isdir(fname_gw):
             os.makedirs(fname_gw)
             

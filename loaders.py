@@ -10,32 +10,100 @@ import torch
 from torch.utils.data import TensorDataset, DataLoader, Dataset
 
 from datasets.curriculum_paths import build_curriculum_filename, resolve_active_n_total_values
+import multifield_coverage
+
+
+def _possible_centroids(grid_size, grid_geometry='linspace', granularity=8):
+    """The same (x, y) grid-slot centroids dataset_generator.py's DatasetGenerator.__init__ builds
+    (self.possible_centroids), needed here to turn a stored slot index back into a position for
+    live jitter + evidence computation. grid_size==3/9 use fixed lists there; our own pipelines
+    only ever use the general linspace(0.1, 0.9, grid_size) case, or the pixel_block alternative."""
+    if grid_geometry == 'pixel_block':
+        denom = grid_size * granularity - 1
+        grid = (np.arange(grid_size) * granularity + (granularity - 1) / 2) / denom
+        idx = np.arange(grid_size * grid_size)
+        col, row = idx % grid_size, idx // grid_size
+        return np.stack([grid[col], grid[row]], axis=-1).astype(np.float32)
+    grid = np.linspace(0.1, 0.9, grid_size, dtype=np.float32)
+    return np.array([(x, y) for (x, y) in product(grid, grid)], dtype=np.float32)
+
+
+def _flat_glimpse_evidence(gaze_xy, item_coords, item_shape_ids, n_shapes, shape_max_dist, logscale, eps=1e-10):
+    """Port of dataset_generator.py's calculate_proximity, parameterized explicitly instead of via
+    self: evidence for a batch of T arbitrary gaze positions against one scene's occupied slots.
+    Accumulates over every item within shape_max_dist of a gaze (matching the original's += when
+    multiple same-shape items fall in range of one glimpse), log or linear falloff."""
+    T = gaze_xy.shape[0]
+    out = np.zeros((T, n_shapes), dtype=np.float32)
+    O = item_coords.shape[0]
+    if O == 0:
+        return out
+    d = np.linalg.norm(gaze_xy[:, None, :] - item_coords[None, :, :], axis=-1)  # (T, O)
+    gl_idx, obj_idx = np.nonzero(d <= shape_max_dist + eps)
+    if gl_idx.size == 0:
+        return out
+    sh_idx = item_shape_ids[obj_idx]
+    if logscale:
+        val = -np.log(d[gl_idx, obj_idx] + eps)
+    elif shape_max_dist != 0:
+        val = 1.0 - d[gl_idx, obj_idx] / shape_max_dist
+    else:
+        val = np.ones_like(d[gl_idx, obj_idx])
+    np.add.at(out, (gl_idx, sh_idx), val)
+    return out
+
+
+def _multifield_glimpse_evidence(gaze_xy, item_coords, item_shape_ids, n_shapes, multifield_cfg, slot_size):
+    """Port of dataset_generator.py's calculate_proximity_multifield, parameterized explicitly."""
+    n_f = multifield_coverage.n_fields(multifield_cfg)
+    T = gaze_xy.shape[0]
+    if item_coords.shape[0] == 0:
+        return np.zeros((T, n_f * n_shapes), dtype=np.float32)
+    d = (item_coords[None, :, :] - gaze_xy[:, None, :]) / slot_size  # (T, O, 2)
+    w = multifield_coverage.multifield_weights(d[..., 0], d[..., 1], multifield_cfg)  # (T, O, F)
+    onehot = np.eye(n_shapes)[item_shape_ids]  # (O, n_shapes)
+    out = np.einsum('tof,ov->tfv', w, onehot)
+    return out.reshape(T, n_f * n_shapes).astype(np.float32)
 
 
 class CoveragePoolTensorDataset(Dataset):
-    """--coverage=partial: on every access (every epoch, every training step), freshly draws
-    which objects are excluded (from a precomputed pool of n_sets recoverable choices), what order
-    the rest are glimpsed in, and (--timesteps=variable) how many glimpses the sequence gets --
-    then builds that access's input/shape_label/n_real_glimpses by indexing into every real
-    object's own precomputed glimpse evidence (dataset_generator.py's generate_one_example). This
-    replaces cycling a handful of fully-baked sequences with the reference's own per-epoch
-    fixation redraw: a glimpse's evidence depends on WHERE it looks, not WHEN in the sequence, so
-    reordering/retiming only needs index lookups, no evidence recomputation.
+    """--coverage=partial: on every access (every epoch, every training step), freshly draws which
+    objects are excluded (from a precomputed pool of n_sets MAXIMAL recoverable exclusion sets,
+    subsampled by a freshly-drawn fraction every access), what order the rest are glimpsed in, and
+    (--timesteps=variable) how many glimpses the sequence gets -- then computes that access's
+    input/shape_label/n_real_glimpses LIVE: a fresh, independent gaze jitter and glimpse evidence
+    for every single glimpse position, including repeat visits to the same object, exactly
+    matching the reference's own per-glimpse jitter redraw (dorsal/glimpse.py's jitter_gaze) rather
+    than reusing one precomputed noisy sample per object. Only each scene's layout (which slots are
+    occupied, by what) is precomputed, read from locations_class_index -- nothing noisy is.
 
     `other_tensors` are returned unchanged per access (same for every exclusion/order/length draw);
     output tuple order matches get_loader's non-pool tensors tuple with input/shape_label/
     n_real_glimpses in place of their old indices, so downstream code needs no further changes."""
 
-    def __init__(self, other_tensors, pool_object_xy, pool_object_evidence, pool_mask, pool_n_real,
+    def __init__(self, other_tensors, pool_object_slot, pool_mask, pool_n_real, full_scene_shape_vec,
+                 possible_centroids, noise_level, n_shapes, shape_max_dist, logscale,
+                 multifield_active, multifield_cfg, slot_size, border, pixel_height, pixel_width,
                  n_glimpses, timesteps_variable, timesteps_rho_min, rho_denom, revisit_with_replacement,
                  coverage_f_max, is_train):
         self.other_tensors = list(other_tensors)
-        self.pool_object_xy = pool_object_xy
-        self.pool_object_evidence = pool_object_evidence
+        self.pool_object_slot = pool_object_slot    # (nex, max_n) int64, slot index per object
         self.pool_mask = pool_mask
         self.pool_n_real = pool_n_real
+        self.full_scene_shape_vec = full_scene_shape_vec  # (nex, n_slots) int64, raw class id (0=absent)
+        self.possible_centroids = possible_centroids      # (n_slots, 2)
         self.n = pool_n_real.shape[0]
         self.n_sets = pool_mask.shape[1]
+        self.nl = 0.1 * noise_level
+        self.n_shapes = n_shapes
+        self.shape_max_dist = shape_max_dist
+        self.logscale = logscale
+        self.multifield_active = multifield_active
+        self.multifield_cfg = multifield_cfg
+        self.slot_size = slot_size
+        self.half_glim = border // 2
+        self.image_size_nobord = np.array([pixel_height, pixel_width], dtype=np.float32)
+        self.imsize_wbord = self.image_size_nobord + border
         self.n_glimpses = n_glimpses
         self.timesteps_variable = timesteps_variable
         self.timesteps_rho_min = timesteps_rho_min
@@ -47,13 +115,19 @@ class CoveragePoolTensorDataset(Dataset):
     def __len__(self):
         return self.n
 
+    def _scale(self, coords_1x1):
+        coords_image = np.round(coords_1x1 * self.image_size_nobord[::-1] + self.half_glim)
+        return coords_image / self.imsize_wbord[::-1]
+
     def __getitem__(self, idx):
-        # Eval: every draw below (set choice, exclusion subset, order, length) uses a generator
-        # seeded by idx instead of the global RNG, so the same example gets the same sequence on
-        # every evaluation -- a stable metric, matching the reference's one-fixed-sequence-per-
-        # scene evaluation (dorsal/defaults.py) instead of only pinning the exclusion-set choice.
+        # Eval: every draw below (set choice, exclusion subset, order, length, AND jitter) uses a
+        # generator seeded by idx instead of the global RNG, so the same example gets the same
+        # sequence on every evaluation -- a stable metric, matching the reference's one-fixed-
+        # sequence-per-scene evaluation (dorsal/defaults.py) instead of only pinning the exclusion
+        # set.
         gen = torch.Generator().manual_seed(int(idx)) if not self.is_train else None
         py_rng = random.Random(int(idx)) if not self.is_train else random
+        np_rng = np.random.RandomState(int(idx)) if not self.is_train else np.random
 
         def randperm(n):
             return torch.randperm(n, generator=gen)
@@ -111,9 +185,34 @@ class CoveragePoolTensorDataset(Dataset):
         if T < self.n_glimpses:
             seq = torch.cat([seq, seq[-1].repeat(self.n_glimpses - T)])
 
-        xy_seq = self.pool_object_xy[idx, seq]        # (n_glimpses, 2)
-        ev_seq = self.pool_object_evidence[idx, seq]  # (n_glimpses, pix_size)
-        input_ex = torch.cat([xy_seq, ev_seq], dim=-1)
+        # --- live jitter + evidence, independently per glimpse position (including repeats) ---
+        object_slots = self.pool_object_slot[idx, :n_real].numpy()      # (n_real,) grid slot index
+        true_xy = self.possible_centroids[object_slots[seq.numpy()]]    # (n_glimpses, 2), noiseless
+        gaze_xy = np.empty_like(true_xy)
+        for t in range(self.n_glimpses):
+            ox, oy = true_xy[t]
+            while True:
+                nx, ny = np_rng.multivariate_normal([0, 0], [[self.nl**2, 0], [0, self.nl**2]], 1)[0]
+                cx, cy = nx + ox, ny + oy
+                if 0 <= cx <= 1 and 0 <= cy <= 1:
+                    break
+            gaze_xy[t] = (cx, cy)
+
+        scene_shapes = self.full_scene_shape_vec[idx].numpy()           # (n_slots,) raw class id, 0=absent
+        item_slots = np.flatnonzero(scene_shapes != 0)
+        item_coords = self.possible_centroids[item_slots]
+        item_shape_ids = scene_shapes[item_slots]
+        if self.multifield_active:
+            ev = _multifield_glimpse_evidence(
+                gaze_xy, item_coords, item_shape_ids, self.n_shapes, self.multifield_cfg, self.slot_size
+            )
+        else:
+            ev = _flat_glimpse_evidence(
+                gaze_xy, item_coords, item_shape_ids, self.n_shapes, self.shape_max_dist, self.logscale
+            )
+        xy_scaled = self._scale(gaze_xy)
+        input_ex = torch.tensor(np.concatenate([xy_scaled, ev], axis=-1)).float()
+        ev_seq = torch.tensor(ev).float()
         n_real_glimpses = torch.tensor(T, dtype=torch.long)
         return (
             self.other_tensors[0][idx], input_ex, self.other_tensors[1][idx], self.other_tensors[2][idx],
@@ -257,6 +356,7 @@ def get_curriculum_dataset(config, dataset_split, test_condition=None):
         if getattr(config, 'coverage', 'full') == 'partial' and getattr(config, 'coverage_resamples', 1) > 1
         else ''
     )
+    grid_geometry = '_pixelgrid' if getattr(config, 'grid_geometry', 'linspace') == 'pixel_block' else ''
 
     active_n_total_values = resolve_active_n_total_values(
         config.train_n_total_values_list, config.test_n_total_values_list,
@@ -284,6 +384,7 @@ def get_curriculum_dataset(config, dataset_split, test_condition=None):
         coverage=coverage,
         variable_t=variable_t,
         coverage_resamples=coverage_resamples,
+        grid_geometry=grid_geometry,
     )
 
     if not os.path.exists(fname + '.nc'):
@@ -689,17 +790,30 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                 xy = xy.view((nex, -1))
 
     if coverage_pool_active:
-        # --coverage=partial: every real object's own glimpse evidence, read once here; the fresh
-        # per-access exclusion/order/length sampling happens in CoveragePoolTensorDataset below.
-        pool_object_xy = torch.tensor(dataset['coverage_pool_object_xy_scaled'].values).float()  # (nex, max_n, 2)
-        if multifield_active:
-            mf = dataset['coverage_pool_object_evidence_multifield'].values  # (nex, max_n, n_fields, 25)
-            nex_p, max_n_p, n_fields_p, n_char_p = mf.shape
-            pool_object_evidence = torch.tensor(mf.reshape(nex_p, max_n_p, n_fields_p * n_char_p)).float()
-        else:
-            pool_object_evidence = torch.tensor(dataset['coverage_pool_object_evidence'].values).float()  # (nex, max_n, 25)
+        # --coverage=partial: only each scene's layout (slot index per real object, plus the full
+        # occupied-slot/shape map for the whole scene) is read here. Gaze jitter and glimpse
+        # evidence are computed fresh, live, per glimpse in CoveragePoolTensorDataset below --
+        # nothing noisy is precomputed, matching the reference's per-glimpse jitter redraw.
+        pool_object_slot = torch.tensor(dataset['coverage_pool_object_slot'].values).long()  # (nex, max_n)
         pool_mask = torch.tensor(dataset['coverage_pool_mask'].values).bool()  # (nex, n_sets, max_n)
         pool_n_real = torch.tensor(dataset['coverage_pool_n_real'].values).long()  # (nex,)
+        full_scene_shape_vec = torch.tensor(dataset['locations_class_index'].values).long()  # (nex, n_slots)
+        grid_geometry = getattr(config, 'grid_geometry', 'linspace')
+        granularity = getattr(config, 'where_xy_granularity', 8)
+        possible_centroids = _possible_centroids(config.grid, grid_geometry, granularity)
+        if grid_geometry == 'pixel_block':
+            slot_size = granularity / (config.grid * granularity - 1)
+        else:
+            grid_vals = np.linspace(0.1, 0.9, config.grid, dtype=np.float32)
+            slot_size = (grid_vals[1] - grid_vals[0]) if config.grid > 1 else 1.0
+        border = image_width - dataset.attrs['pixel_width']
+        # Matches generate_one_example's shape_max_dist (dataset_generator.py): an explicit
+        # --what_symbolic_radius overrides the legacy noise_level-derived radius (truncate=True's
+        # branch isn't used by any of this project's own pipelines).
+        pool_shape_max_dist = (
+            config.what_symbolic_radius if getattr(config, 'what_symbolic_radius', None) is not None
+            else 3 * (config.noise_level * 0.1)
+        )
 
     # Create merged input (or not)
     if config.whole_image:
@@ -735,8 +849,14 @@ def get_loader(dataset, config, batch_size=None, gaze=None, is_train=True):
                           numerosity_min_tensor, numerosity_max_tensor)
         train_vals = getattr(config, 'train_n_total_values_list', None) or getattr(config, 'train_n_total_values', None)
         rho_denom = max(train_vals) if train_vals else config.n_glimpses
+        pool_n_shapes = 2 if (config.same and config.sort) else 25  # matches models.py's choose_model
         dset = CoveragePoolTensorDataset(
-            other_tensors, pool_object_xy, pool_object_evidence, pool_mask, pool_n_real,
+            other_tensors, pool_object_slot, pool_mask, pool_n_real, full_scene_shape_vec,
+            possible_centroids, noise_level=config.noise_level, n_shapes=pool_n_shapes,
+            shape_max_dist=pool_shape_max_dist, logscale=config.logscale,
+            multifield_active=multifield_active, multifield_cfg=multifield_coverage.glimpse_config({'type': 'multifield'}),
+            slot_size=slot_size, border=border, pixel_height=dataset.attrs['pixel_height'],
+            pixel_width=dataset.attrs['pixel_width'],
             n_glimpses=config.n_glimpses,
             timesteps_variable=(getattr(config, 'timesteps', 'fixed') == 'variable'),
             timesteps_rho_min=getattr(config, 'timesteps_rho_min', 1.0),
