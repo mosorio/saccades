@@ -188,15 +188,11 @@ class CoveragePoolTensorDataset(Dataset):
         # --- live jitter + evidence, independently per glimpse position (including repeats) ---
         object_slots = self.pool_object_slot[idx, :n_real].numpy()      # (n_real,) grid slot index
         true_xy = self.possible_centroids[object_slots[seq.numpy()]]    # (n_glimpses, 2), noiseless
-        gaze_xy = np.empty_like(true_xy)
-        for t in range(self.n_glimpses):
-            ox, oy = true_xy[t]
-            while True:
-                nx, ny = np_rng.multivariate_normal([0, 0], [[self.nl**2, 0], [0, self.nl**2]], 1)[0]
-                cx, cy = nx + ox, ny + oy
-                if 0 <= cx <= 1 and 0 <= cy <= 1:
-                    break
-            gaze_xy[t] = (cx, cy)
+        gaze_xy = true_xy + np_rng.normal(0.0, self.nl, size=true_xy.shape)
+        out = ((gaze_xy < 0) | (gaze_xy > 1)).any(axis=-1)
+        while out.any():
+            gaze_xy[out] = true_xy[out] + np_rng.normal(0.0, self.nl, size=(int(out.sum()), 2))
+            out = ((gaze_xy < 0) | (gaze_xy > 1)).any(axis=-1)
 
         scene_shapes = self.full_scene_shape_vec[idx].numpy()           # (n_slots,) raw class id, 0=absent
         item_slots = np.flatnonzero(scene_shapes != 0)
