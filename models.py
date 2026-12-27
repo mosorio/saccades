@@ -627,7 +627,10 @@ class RNNClassifier2stream(nn.Module):
             joint_widths = kwargs.get('joint_hidden_size', None)
             self.joint_hidden_size = list(joint_widths) if joint_widths is not None else [256, hidden_size]
             self.joint_layers = nn.ModuleList()
-            effective_pix_size = (self.n_shapes - 1) if self.trim_what_input else pix_size
+            if self.trim_what_input:
+                effective_pix_size = self.mf_n_fields * self.map_classes if self.multifield_active else self.n_shapes - 1
+            else:
+                effective_pix_size = pix_size
             in_width = effective_pix_size + self.xy_preencode_size
             for out_width in self.joint_hidden_size:
                 self.joint_layers.append(nn.Linear(in_width, out_width))
@@ -729,7 +732,12 @@ class RNNClassifier2stream(nn.Module):
 
             if self.small_model_encoder:
                 if self.trim_what_input:
-                    pix = pix[:, 1:self.n_shapes]
+                    if self.multifield_active:
+                        B = pix.size(0)
+                        pix = pix.view(B, self.mf_n_fields, self.mf_input_n_values)[:, :, 1:self.map_classes + 1]
+                        pix = pix.reshape(B, -1)
+                    else:
+                        pix = pix[:, 1:self.n_shapes]
                 xy_enc = torch.relu(self.xy_preencoder(xy))
                 combined = torch.cat((pix, xy_enc), dim=-1)
                 for layer in self.joint_layers:
