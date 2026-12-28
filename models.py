@@ -732,12 +732,18 @@ class RNNClassifier2stream(nn.Module):
 
             if self.small_model_encoder:
                 if self.trim_what_input:
+                    # Real shape classes are {1..map_classes-1, map_classes+1} -- index map_classes
+                    # itself is always unused (a gap in the raw class-ID scheme), so a contiguous
+                    # 1:map_classes+1 slice keeps that dead channel and drops the real one after it.
+                    real_idx = torch.tensor(
+                        list(range(1, self.map_classes)) + [self.map_classes + 1], device=pix.device
+                    )
                     if self.multifield_active:
                         B = pix.size(0)
-                        pix = pix.view(B, self.mf_n_fields, self.mf_input_n_values)[:, :, 1:self.map_classes + 1]
+                        pix = pix.view(B, self.mf_n_fields, self.mf_input_n_values)[:, :, real_idx]
                         pix = pix.reshape(B, -1)
                     else:
-                        pix = pix[:, 1:self.n_shapes]
+                        pix = pix[:, real_idx]
                 xy_enc = torch.relu(self.xy_preencoder(xy))
                 combined = torch.cat((pix, xy_enc), dim=-1)
                 for layer in self.joint_layers:
